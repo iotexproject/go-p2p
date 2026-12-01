@@ -281,6 +281,72 @@ func TestUnicastReadTimeout(t *testing.T) {
 	requireUnicastSlotsEmpty(t, h)
 }
 
+func TestUnicastOutboundWriteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ctxTimeout time.Duration
+	}{
+		{name: "context deadline", ctxTimeout: 200 * time.Millisecond},
+		{name: "default timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := defaultUnicastWriteTimeout
+			defaultUnicastWriteTimeout = 200 * time.Millisecond
+			t.Cleanup(func() { defaultUnicastWriteTimeout = previous })
+			setupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			newHost := func(key string) *Host {
+				h, err := NewHost(setupCtx, Port(0), MasterKey(key), SecureIO())
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, h.Close()) })
+				return h
+			}
+			a, b := newHost("write-deadline-a"), newHost("write-deadline-b")
+			// The remote side accepts the stream but never reads from it.
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseStreams := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseStreams)
+			accepted := make(chan struct{}, 1)
+			b.host.SetStreamHandler("write-deadline", func(s network.Stream) {
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
+				<-release
+				_ = s.Reset()
+			})
+			require.NoError(t, a.Connect(setupCtx, b.Info()))
+
+			ctx := context.Background()
+			if tc.ctxTimeout > 0 {
+				var cancelSend context.CancelFunc
+				ctx, cancelSend = context.WithTimeout(ctx, tc.ctxTimeout)
+				defer cancelSend()
+			}
+			payload := make([]byte, 4<<20)
+			result := make(chan error, 1)
+			start := time.Now()
+			go func() { result <- a.Unicast(ctx, b.Info(), "write-deadline", payload) }()
+			select {
+			case err := <-result:
+				require.Error(t, err)
+				require.Less(t, time.Since(start), 3*time.Second)
+			case <-time.After(5 * time.Second):
+				// Unblock the writer and join it before failing.
+				releaseStreams()
+				<-result
+				t.Fatal("unicast write did not time out")
+			}
+			select {
+			case <-accepted:
+			default:
+				t.Fatal("remote peer did not accept the stream")
+			}
+		})
+	}
+}
+
 func TestBlockPeerTTLExpiryDoesNotRenewOnCheck(t *testing.T) {
 	h, raw := newHardeningHost(t)
 	h.peerManager = newPeerManager(raw, nil, "test", withBlacklistTolerance(3), withBlacklistTimeout(60*time.Millisecond))

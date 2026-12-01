@@ -86,6 +86,7 @@ type (
 
 var (
 	defaultUnicastReadTimeout          = 15 * time.Second
+	defaultUnicastWriteTimeout         = 15 * time.Second
 	maxConcurrentUnicastStreams        = 256
 	maxConcurrentUnicastStreamsPerPeer = 4
 )
@@ -696,11 +697,24 @@ func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic stri
 	if err != nil {
 		return errors.Wrap(err, "failed to build stream with the peer")
 	}
+	// Bound the write by the caller's deadline, or by the default when none is set.
+	deadline := time.Now().Add(defaultUnicastWriteTimeout)
+	if d, ok := ctx.Deadline(); ok {
+		deadline = d
+	}
+	if err = stream.SetWriteDeadline(deadline); err != nil {
+		stream.Reset()
+		return errors.Wrap(err, "failed to set write deadline")
+	}
 	if _, err = stream.Write(data); err != nil {
 		stream.Reset()
 		return errors.Wrap(err, "failed to write stream")
 	}
-	return stream.Close()
+	if err = stream.Close(); err != nil {
+		stream.Reset()
+		return errors.Wrap(err, "failed to close stream")
+	}
+	return nil
 }
 
 // ClearBlocklist clears the blocklist
