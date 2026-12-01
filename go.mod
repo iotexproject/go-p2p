@@ -4,7 +4,6 @@ go 1.22.0
 
 require (
 	github.com/hashicorp/golang-lru v1.0.2
-	github.com/iotexproject/go-pkgs v0.1.15
 	github.com/ipfs/go-cid v0.5.0
 	github.com/libp2p/go-libp2p v0.39.0
 	github.com/libp2p/go-libp2p-kad-dht v0.29.0
