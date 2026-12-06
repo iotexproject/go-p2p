@@ -45,33 +45,36 @@ type (
 
 	// Config enumerates the configs required by a host
 	Config struct {
-		ProtocolID               protocol.ID     `yaml:"protocolID "`
-		HostName                 string          `yaml:"hostName"`
-		Port                     int             `yaml:"port"`
-		ExternalHostName         string          `yaml:"externalHostName"`
-		ExternalPort             int             `yaml:"externalPort"`
-		SecureIO                 bool            `yaml:"secureIO"`
-		Gossip                   bool            `yaml:"gossip"`
-		ConnectTimeout           time.Duration   `yaml:"connectTimeout"`
-		BlackListTimeout         time.Duration   `yaml:"blackListTimeout"`
-		MasterKey                string          `yaml:"masterKey"`
-		Relay                    string          `yaml:"relay"` // could be `active`, `nat`, `disable`
-		ConnLowWater             int             `yaml:"connLowWater"`
-		ConnHighWater            int             `yaml:"connHighWater"`
-		RateLimiterLRUSize       int             `yaml:"rateLimiterLRUSize"`
-		BlockListLRUSize         int             `yaml:"blockListLRUSize"`
-		BlockListErrorThreshold  int             `yaml:"blockListErrorThreshold"`
-		BlockListCleanupInterval time.Duration   `yaml:"blockListCleanupInterval"`
-		ConnGracePeriod          time.Duration   `yaml:"connGracePeriod"`
-		EnableRateLimit          bool            `yaml:"enableRateLimit"`
-		RateLimit                RateLimitConfig `yaml:"rateLimit"`
-		PrivateNetworkPSK        string          `yaml:"privateNetworkPSK"`
-		GroupID                  string          `yaml:"groupID"`
-		MaxPeer                  int             `yaml:"maxPeer"`
-		MaxMessageSize           int             `yaml:"maxMessageSize"`
-		BlacklistTolerance       int             `yaml:"blacklistTolerance"`
-		MaxConn                  int             `yaml:"maxConn"`
-		MaxStreamPerPeer         int             `yaml:"maxStreamPerPeer"`
+		ProtocolID               protocol.ID           `yaml:"protocolID "`
+		HostName                 string                `yaml:"hostName"`
+		Port                     int                   `yaml:"port"`
+		ExternalHostName         string                `yaml:"externalHostName"`
+		ExternalPort             int                   `yaml:"externalPort"`
+		SecureIO                 bool                  `yaml:"secureIO"`
+		Gossip                   bool                  `yaml:"gossip"`
+		ConnectTimeout           time.Duration         `yaml:"connectTimeout"`
+		BlackListTimeout         time.Duration         `yaml:"blackListTimeout"`
+		MasterKey                string                `yaml:"masterKey"`
+		Relay                    string                `yaml:"relay"` // could be `active`, `nat`, `disable`
+		ConnLowWater             int                   `yaml:"connLowWater"`
+		ConnHighWater            int                   `yaml:"connHighWater"`
+		RateLimiterLRUSize       int                   `yaml:"rateLimiterLRUSize"`
+		BlockListLRUSize         int                   `yaml:"blockListLRUSize"`
+		BlockListErrorThreshold  int                   `yaml:"blockListErrorThreshold"`
+		BlockListCleanupInterval time.Duration         `yaml:"blockListCleanupInterval"`
+		ConnGracePeriod          time.Duration         `yaml:"connGracePeriod"`
+		EnableRateLimit          bool                  `yaml:"enableRateLimit"`
+		RateLimit                RateLimitConfig       `yaml:"rateLimit"`
+		PrivateNetworkPSK        string                `yaml:"privateNetworkPSK"`
+		GroupID                  string                `yaml:"groupID"`
+		MaxPeer                  int                   `yaml:"maxPeer"`
+		MaxMessageSize           int                   `yaml:"maxMessageSize"`
+		BlacklistTolerance       int                   `yaml:"blacklistTolerance"`
+		MaxConn                  int                   `yaml:"maxConn"`
+		MaxStreamPerPeer         int                   `yaml:"maxStreamPerPeer"`
+		EnablePQTLS              bool                  `yaml:"enablePQTLS"`
+		StrictPQTLS              bool                  `yaml:"strictPQTLS"`
+		PQPeerIdentity           *PQPeerIdentityConfig `yaml:"-"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -274,6 +277,38 @@ func WithMaxConnAndStream(conn, stream uint32) Option {
 	}
 }
 
+// WithPQTLS enables post-quantum hybrid TLS 1.3 (X25519MLKEM768) transport security.
+func WithPQTLS() Option {
+	return func(cfg *Config) error {
+		cfg.SecureIO = true
+		cfg.EnablePQTLS = true
+		return nil
+	}
+}
+
+// WithStrictPQTLS enforces X25519MLKEM768-only TLS 1.3 and disables classical security fallbacks.
+func WithStrictPQTLS() Option {
+	return func(cfg *Config) error {
+		cfg.SecureIO = true
+		cfg.EnablePQTLS = true
+		cfg.StrictPQTLS = true
+		return nil
+	}
+}
+
+// WithPQPeerIdentity enables mutual post-quantum peer authentication bound to the live TLS 1.3 session.
+func WithPQPeerIdentity(idCfg PQPeerIdentityConfig) Option {
+	return func(cfg *Config) error {
+		if err := validatePQPeerIdentityConfig(&idCfg); err != nil {
+			return err
+		}
+		cfg.SecureIO = true
+		cfg.EnablePQTLS = true
+		cfg.PQPeerIdentity = clonePQPeerIdentityConfig(&idCfg)
+		return nil
+	}
+}
+
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
 	host           core.Host
@@ -290,6 +325,7 @@ type Host struct {
 	peersLimiters  *lru.Cache
 	unicastLimiter *lru.Cache
 	peerManager    *peerManager
+	pqPeers        *pqPeerRegistry
 }
 
 func p2pMessageInspector(h *Host) func(peerID peer.ID, msg *pubsub.RPC) error {
@@ -345,6 +381,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	pqPeers := newPQPeerRegistry()
 	opts := []libp2p.Option{
 		libp2p.ListenAddrStrings(fmt.Sprintf("/ip4/%s/tcp/%d", ip, cfg.Port)),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
@@ -354,7 +391,6 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 			return addrs
 		}),
 		libp2p.Identity(prikey),
-		libp2p.DefaultSecurity,
 		libp2p.Transport(func(upgrader transport.Upgrader) *tcp.TcpTransport {
 			tp, err := tcp.NewTCPTransport(upgrader, &network.NullResourceManager{}, nil, tcp.WithConnectionTimeout(cfg.ConnectTimeout))
 			if err != nil {
@@ -395,7 +431,30 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	}
 
 	if !cfg.SecureIO {
+		if cfg.EnablePQTLS || cfg.StrictPQTLS || cfg.PQPeerIdentity != nil {
+			return nil, errors.New("pq-tls options require SecureIO to be enabled")
+		}
 		opts = append(opts, libp2p.NoSecurity)
+	} else if cfg.EnablePQTLS || cfg.StrictPQTLS {
+		if err := validatePQPeerIdentityConfig(cfg.PQPeerIdentity); err != nil {
+			return nil, err
+		}
+		pqOpts := pqTLSOptions{
+			strict:     cfg.StrictPQTLS,
+			pqIdentity: clonePQPeerIdentityConfig(cfg.PQPeerIdentity),
+			registry:   pqPeers,
+		}
+		opts = append(opts, libp2p.Security(string(PQTLSProtocolID), newPQTLSTransportConstructor(pqOpts)))
+		// Disable classical unauthenticated fallbacks when strict mode or mutual PQ peer identity is enabled,
+		// so peers cannot downgrade to /tls/1.0.0 or /noise and bypass PQ identity verification.
+		if !cfg.StrictPQTLS && cfg.PQPeerIdentity == nil {
+			opts = append(opts, libp2p.DefaultSecurity)
+		}
+	} else {
+		if cfg.PQPeerIdentity != nil {
+			return nil, errors.New("PQPeerIdentity requires EnablePQTLS")
+		}
+		opts = append(opts, libp2p.DefaultSecurity)
 	}
 
 	// relay option
@@ -467,6 +526,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		unicastLimiter: unicastLimiters,
 		peerManager: newPeerManager(host, routing.NewRoutingDiscovery(kad), cfg.GroupID,
 			withMaxPeers(cfg.MaxPeer), withBlacklistTolerance(cfg.BlacklistTolerance), withBlacklistTimeout(cfg.BlackListTimeout)),
+		pqPeers: pqPeers,
 	}
 	myHost.pubsub, err = newPubSub(ctx, host,
 		pubsub.WithBlacklist(blacklist),
@@ -482,7 +542,9 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	Logger().Info("P2p host started.",
 		zap.Strings("address", addrs),
 		zap.Bool("secureIO", myHost.cfg.SecureIO),
-		zap.Bool("gossip", myHost.cfg.Gossip))
+		zap.Bool("gossip", myHost.cfg.Gossip),
+		zap.Bool("enablePQTLS", myHost.cfg.EnablePQTLS),
+		zap.Bool("strictPQTLS", myHost.cfg.StrictPQTLS))
 	return &myHost, nil
 }
 
@@ -727,6 +789,17 @@ func (h *Host) Neighbors(ctx context.Context) []core.PeerAddrInfo {
 // ConnectedPeers returns the connected peers' addrinfo
 func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 	return h.peerManager.ConnectedPeers()
+}
+
+// PeerPQIdentity returns the verified post-quantum security info for a connected peer.
+func (h *Host) PeerPQIdentity(peerID peer.ID) (PQPeerInfo, bool) {
+	if h == nil || h.pqPeers == nil || peerID == "" {
+		return PQPeerInfo{}, false
+	}
+	if h.host != nil && h.host.Network().Connectedness(peerID) != network.Connected {
+		return PQPeerInfo{}, false
+	}
+	return h.pqPeers.get(peerID)
 }
 
 // Close closes the host
