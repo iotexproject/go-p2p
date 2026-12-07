@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -677,30 +678,9 @@ func TestPQAuthRejectsOversizedAndForgedFrames(t *testing.T) {
 
 	dialAndHandshakeTLS := func(t *testing.T) (*tls.Conn, peer.ID) {
 		t.Helper()
-		clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		tlsConn, clientID, err := dialRawPQTLS(ctx, tcpAddr, host.host.ID(), 3*time.Second)
 		require.NoError(t, err)
-		clientID, err := peer.IDFromPrivateKey(clientKey)
-		require.NoError(t, err)
-		clientIdentity, err := libp2ptls.NewIdentity(clientKey)
-		require.NoError(t, err)
-
-		rawConn, err := net.DialTimeout("tcp", tcpAddr, 2*time.Second)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = rawConn.Close() })
-		require.NoError(t, rawConn.SetDeadline(time.Now().Add(3*time.Second)))
-
-		selected, err := multistream.SelectOneOf([]protocol.ID{PQTLSProtocolID}, rawConn)
-		require.NoError(t, err)
-		require.Equal(t, PQTLSProtocolID, selected)
-
-		tlsCfg, _ := clientIdentity.ConfigForPeer(host.host.ID())
-		tlsCfg.MinVersion = tls.VersionTLS13
-		tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
-		tlsCfg.NextProtos = []string{"/yamux/2.0.0", "libp2p"}
-
-		tlsConn := tls.Client(rawConn, tlsCfg)
-		require.NoError(t, tlsConn.HandshakeContext(ctx))
-		require.Equal(t, tls.X25519MLKEM768, tlsConn.ConnectionState().CurveID)
+		t.Cleanup(func() { _ = tlsConn.Close() })
 		return tlsConn, clientID
 	}
 
@@ -789,6 +769,527 @@ func TestPQAuthRejectsOversizedAndForgedFrames(t *testing.T) {
 		_, err = clientTP.SecureOutbound(stallCtx, clientPipe, serverID)
 		require.Error(t, err)
 		require.NoError(t, <-srvDone)
+	})
+}
+
+func dialRawPQTLS(ctx context.Context, tcpAddr string, remoteID peer.ID, deadline time.Duration) (*tls.Conn, peer.ID, error) {
+	clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	clientID, err := peer.IDFromPrivateKey(clientKey)
+	if err != nil {
+		return nil, "", err
+	}
+	clientIdentity, err := libp2ptls.NewIdentity(clientKey)
+	if err != nil {
+		return nil, "", err
+	}
+
+	rawConn, err := net.DialTimeout("tcp", tcpAddr, deadline)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := rawConn.SetDeadline(time.Now().Add(deadline)); err != nil {
+		_ = rawConn.Close()
+		return nil, "", err
+	}
+
+	selected, err := multistream.SelectOneOf([]protocol.ID{PQTLSProtocolID}, rawConn)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, "", err
+	}
+	if selected != PQTLSProtocolID {
+		_ = rawConn.Close()
+		return nil, "", fmt.Errorf("unexpected protocol %s", selected)
+	}
+
+	tlsCfg, _ := clientIdentity.ConfigForPeer(remoteID)
+	tlsCfg.MinVersion = tls.VersionTLS13
+	tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+	tlsCfg.NextProtos = []string{"/yamux/2.0.0", "libp2p"}
+
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, "", err
+	}
+	if tlsConn.ConnectionState().CurveID != tls.X25519MLKEM768 {
+		_ = rawConn.Close()
+		return nil, "", fmt.Errorf("unexpected curve %s", tlsConn.ConnectionState().CurveID)
+	}
+	return tlsConn, clientID, nil
+}
+
+func TestPQAuthInitiatorFirstZeroResponderSignOnInvalidOrStalledInitiator(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const algID uint32 = 11
+	pubHost, privHost, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pubClient, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	var (
+		responderSignCount   atomic.Int32
+		responderVerifyCount atomic.Int32
+	)
+	host, err := NewHost(ctx,
+		Port(0),
+		SecureIO(),
+		WithStrictPQTLS(),
+		MasterKey("initiator-first-responder"),
+		WithPQPeerIdentity(PQPeerIdentityConfig{
+			AlgID:  algID,
+			PubKey: pubHost,
+			Sign: func(msg []byte) ([]byte, error) {
+				responderSignCount.Add(1)
+				return ed25519.Sign(privHost, msg), nil
+			},
+			Verify: func(_ peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+				responderVerifyCount.Add(1)
+				if gotAlg != algID || !bytes.Equal(gotPub, pubClient) || !ed25519.Verify(pubClient, msg, sig) {
+					return errors.New("invalid initiator pq signature")
+				}
+				return nil
+			},
+			HandshakeTimeout:   5 * time.Second,
+			PreAuthReadTimeout: 150 * time.Millisecond,
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, host.Close()) }()
+
+	tcpAddr := extractTCPAddr(t, host.Addresses())
+
+	dialAndHandshake := func(t *testing.T) (*tls.Conn, peer.ID) {
+		t.Helper()
+		tlsConn, clientID, err := dialRawPQTLS(ctx, tcpAddr, host.host.ID(), 3*time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = tlsConn.Close() })
+		return tlsConn, clientID
+	}
+
+	assertClosedByServer := func(t *testing.T, conn net.Conn, clientID peer.ID) {
+		t.Helper()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+		var buf [1]byte
+		_, err := io.ReadFull(conn, buf[:])
+		require.Error(t, err)
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			require.False(t, netErr.Timeout(), "expected server-initiated close before client read timeout, got %v", err)
+		}
+		if clientID != "" {
+			_, ok := host.PeerPQIdentity(clientID)
+			require.False(t, ok)
+		}
+	}
+
+	t.Run("ForgedSignatureZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		tlsConn, clientID := dialAndHandshake(t)
+		forgedSig := bytes.Repeat([]byte{0x5A}, ed25519.SignatureSize)
+		frame, err := encodePQAuthFrame(algID, pubClient, forgedSig)
+		require.NoError(t, err)
+		require.NoError(t, writeFull(tlsConn, frame))
+
+		assertClosedByServer(t, tlsConn, clientID)
+		require.Equal(t, int32(1), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("OversizedFrameZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		tlsConn, clientID := dialAndHandshake(t)
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], maxPQAuthPayloadLen+1)
+		require.NoError(t, writeFull(tlsConn, hdr[:]))
+
+		assertClosedByServer(t, tlsConn, clientID)
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("MalformedFrameZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		tlsConn, clientID := dialAndHandshake(t)
+		var bad [24]byte
+		binary.BigEndian.PutUint32(bad[0:4], 20)
+		binary.BigEndian.PutUint32(bad[4:8], algID)
+		binary.BigEndian.PutUint32(bad[8:12], 19) // leaves no room for sigLen + sig
+		require.NoError(t, writeFull(tlsConn, bad[:]))
+
+		assertClosedByServer(t, tlsConn, clientID)
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("ImmediateEOFZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		tlsConn, _ := dialAndHandshake(t)
+		require.NoError(t, tlsConn.Close())
+
+		// Give the responder a brief moment if still unwinding the closed socket.
+		require.NoError(t, waitUntil(10*time.Millisecond, 500*time.Millisecond, func() bool {
+			return responderSignCount.Load() == 0
+		}))
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("StalledInitiatorPreAuthTimeoutZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		start := time.Now()
+		tlsConn, clientID := dialAndHandshake(t)
+		assertClosedByServer(t, tlsConn, clientID)
+		require.Less(t, time.Since(start), 1500*time.Millisecond)
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("PartialFrameStallPreAuthTimeoutZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		start := time.Now()
+		tlsConn, clientID := dialAndHandshake(t)
+		require.NoError(t, writeFull(tlsConn, []byte{0x00, 0x00}))
+		assertClosedByServer(t, tlsConn, clientID)
+		require.Less(t, time.Since(start), 1500*time.Millisecond)
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("StalledBeforeTLSClientHelloZeroSign", func(t *testing.T) {
+		responderSignCount.Store(0)
+		responderVerifyCount.Store(0)
+
+		start := time.Now()
+		rawConn, err := net.DialTimeout("tcp", tcpAddr, 2*time.Second)
+		require.NoError(t, err)
+		defer func() { _ = rawConn.Close() }()
+		require.NoError(t, rawConn.SetDeadline(time.Now().Add(3*time.Second)))
+		selected, err := multistream.SelectOneOf([]protocol.ID{PQTLSProtocolID}, rawConn)
+		require.NoError(t, err)
+		require.Equal(t, PQTLSProtocolID, selected)
+
+		assertClosedByServer(t, rawConn, "")
+		require.Less(t, time.Since(start), 1500*time.Millisecond)
+		require.Equal(t, int32(0), responderVerifyCount.Load())
+		require.Equal(t, int32(0), responderSignCount.Load())
+	})
+
+	t.Run("StrictInitiatorFirstOrderingEventTrace", func(t *testing.T) {
+		clientKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		require.NoError(t, err)
+		clientID, err := peer.IDFromPrivateKey(clientKey)
+		require.NoError(t, err)
+		serverKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+		require.NoError(t, err)
+		serverID, err := peer.IDFromPrivateKey(serverKey)
+		require.NoError(t, err)
+
+		pubC, privC, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		pubS, privS, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		var (
+			eventsMu sync.Mutex
+			events   []string
+		)
+		record := func(ev string) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		}
+
+		clientTP, err := newPQTLSTransport(PQTLSProtocolID, clientKey, []tptu.StreamMuxer{{ID: "/yamux/2.0.0"}}, pqTLSOptions{
+			strict:   true,
+			registry: newPQPeerRegistry(),
+			pqIdentity: &PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubC,
+				Sign: func(msg []byte) ([]byte, error) {
+					record("client-sign")
+					return ed25519.Sign(privC, msg), nil
+				},
+				Verify: func(pid peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					record("client-verify")
+					if pid != serverID || gotAlg != algID || !bytes.Equal(gotPub, pubS) || !ed25519.Verify(pubS, msg, sig) {
+						return errors.New("server verify failed")
+					}
+					return nil
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		serverReg := newPQPeerRegistry()
+		serverTP, err := newPQTLSTransport(PQTLSProtocolID, serverKey, []tptu.StreamMuxer{{ID: "/yamux/2.0.0"}}, pqTLSOptions{
+			strict:   true,
+			registry: serverReg,
+			pqIdentity: &PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubS,
+				Sign: func(msg []byte) ([]byte, error) {
+					record("server-sign")
+					return ed25519.Sign(privS, msg), nil
+				},
+				Verify: func(pid peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					record("server-verify")
+					if pid != clientID || gotAlg != algID || !bytes.Equal(gotPub, pubC) || !ed25519.Verify(pubC, msg, sig) {
+						return errors.New("client verify failed")
+					}
+					return nil
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		clientPipe, serverPipe := net.Pipe()
+		defer clientPipe.Close()
+		defer serverPipe.Close()
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			sc, err := serverTP.SecureInbound(ctx, serverPipe, "")
+			if err == nil && sc == nil {
+				err = errors.New("nil server secure conn")
+			}
+			srvErrCh <- err
+		}()
+
+		cc, err := clientTP.SecureOutbound(ctx, clientPipe, serverID)
+		require.NoError(t, err)
+		require.NotNil(t, cc)
+		require.NoError(t, <-srvErrCh)
+
+		eventsMu.Lock()
+		gotEvents := slices.Clone(events)
+		eventsMu.Unlock()
+		require.Equal(t, []string{"client-sign", "server-verify", "server-sign", "client-verify"}, gotEvents)
+
+		info, ok := serverReg.get(clientID)
+		require.True(t, ok)
+		require.True(t, info.PQAuthenticated)
+	})
+}
+
+func TestPQInboundPreAuthConcurrencyQuota(t *testing.T) {
+	t.Run("OptionValidation", func(t *testing.T) {
+		ctx := context.Background()
+		_, err := NewHost(ctx, Port(0), WithStrictPQTLS(), WithMaxConcurrentPQInboundAuth(0))
+		require.Error(t, err)
+		_, err = NewHost(ctx, Port(0), WithStrictPQTLS(), WithMaxConcurrentPQInboundAuth(-3))
+		require.Error(t, err)
+	})
+
+	runQuotaTest := func(t *testing.T, quota int, serverOpts ...Option) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const algID uint32 = 13
+		pubServer, privServer, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		pubClient, privClient, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		keyClient, _, err := generateKeyPair(fmt.Sprintf("%s-good-client", t.Name()))
+		require.NoError(t, err)
+		goodClientID, err := peer.IDFromPrivateKey(keyClient)
+		require.NoError(t, err)
+
+		var serverSignCount atomic.Int32
+		opts := []Option{
+			Port(0),
+			SecureIO(),
+			WithStrictPQTLS(),
+			MasterKey(fmt.Sprintf("%s-server", t.Name())),
+			WithPQPeerIdentity(PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubServer,
+				Sign: func(msg []byte) ([]byte, error) {
+					serverSignCount.Add(1)
+					return ed25519.Sign(privServer, msg), nil
+				},
+				Verify: func(pid peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					if pid != goodClientID || gotAlg != algID || !bytes.Equal(gotPub, pubClient) || !ed25519.Verify(pubClient, msg, sig) {
+						return errors.New("unauthorized client")
+					}
+					return nil
+				},
+				HandshakeTimeout:   6 * time.Second,
+				PreAuthReadTimeout: 4 * time.Second,
+			}),
+		}
+		opts = append(opts, serverOpts...)
+
+		serverHost, err := NewHost(ctx, opts...)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, serverHost.Close()) }()
+
+		tcpAddr := extractTCPAddr(t, serverHost.Addresses())
+
+		// Saturate all inbound pre-auth slots with concurrent stalled TLS handshakes.
+		stalledConns := make([]*tls.Conn, quota)
+		var (
+			wg      sync.WaitGroup
+			dialErr atomic.Int32
+		)
+		for i := 0; i < quota; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				conn, _, err := dialRawPQTLS(ctx, tcpAddr, serverHost.host.ID(), 5*time.Second)
+				if err != nil {
+					dialErr.Add(1)
+					return
+				}
+				stalledConns[idx] = conn
+			}(i)
+		}
+		wg.Wait()
+		require.Equal(t, int32(0), dialErr.Load())
+		t.Cleanup(func() {
+			for _, c := range stalledConns {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+		})
+
+		// Excess connection beyond quota is rejected immediately without burning responder Sign.
+		start := time.Now()
+		_, _, excessErr := dialRawPQTLS(ctx, tcpAddr, serverHost.host.ID(), 3*time.Second)
+		require.Error(t, excessErr)
+		require.Less(t, time.Since(start), time.Second)
+		require.Equal(t, int32(0), serverSignCount.Load())
+
+		// Legitimate host dial also fails while slots are saturated.
+		blockedHost, err := NewHost(ctx,
+			Port(0),
+			SecureIO(),
+			WithStrictPQTLS(),
+			MasterKey(fmt.Sprintf("%s-good-client", t.Name())),
+			WithPQPeerIdentity(PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubClient,
+				Sign:   func(msg []byte) ([]byte, error) { return ed25519.Sign(privClient, msg), nil },
+				Verify: func(_ peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					if gotAlg != algID || !bytes.Equal(gotPub, pubServer) || !ed25519.Verify(pubServer, msg, sig) {
+						return errors.New("server verify failed")
+					}
+					return nil
+				},
+			}),
+		)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, blockedHost.Close()) }()
+
+		dialCtx, dialCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer dialCancel()
+		require.Error(t, blockedHost.Connect(dialCtx, serverHost.Info()))
+		require.Equal(t, int32(0), serverSignCount.Load())
+
+		// Close all stalled connections to release semaphore slots.
+		for i, c := range stalledConns {
+			if c != nil {
+				_ = c.Close()
+				stalledConns[i] = nil
+			}
+		}
+
+		// Probe directly with pqTLSTransport until slots unwind (avoids libp2p swarm dial backoff),
+		// then verify a fresh legitimate Host completes mutual PQ-TLS handshake cleanly.
+		probeTP, err := newPQTLSTransport(PQTLSProtocolID, keyClient, []tptu.StreamMuxer{{ID: "/yamux/2.0.0"}}, pqTLSOptions{
+			strict: true,
+			pqIdentity: &PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubClient,
+				Sign:   func(msg []byte) ([]byte, error) { return ed25519.Sign(privClient, msg), nil },
+				Verify: func(_ peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					if gotAlg != algID || !bytes.Equal(gotPub, pubServer) || !ed25519.Verify(pubServer, msg, sig) {
+						return errors.New("server verify failed")
+					}
+					return nil
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, waitUntil(20*time.Millisecond, 3*time.Second, func() bool {
+			rawConn, err := net.DialTimeout("tcp", tcpAddr, time.Second)
+			if err != nil {
+				return false
+			}
+			_ = rawConn.SetDeadline(time.Now().Add(2 * time.Second))
+			selected, err := multistream.SelectOneOf([]protocol.ID{PQTLSProtocolID}, rawConn)
+			if err != nil || selected != PQTLSProtocolID {
+				_ = rawConn.Close()
+				return false
+			}
+			sconn, err := probeTP.SecureOutbound(ctx, rawConn, serverHost.host.ID())
+			if err != nil {
+				_ = rawConn.Close()
+				return false
+			}
+			_ = sconn.Close()
+			return true
+		}))
+		require.Equal(t, int32(1), serverSignCount.Load())
+
+		goodHost, err := NewHost(ctx,
+			Port(0),
+			SecureIO(),
+			WithStrictPQTLS(),
+			MasterKey(fmt.Sprintf("%s-good-client", t.Name())),
+			WithPQPeerIdentity(PQPeerIdentityConfig{
+				AlgID:  algID,
+				PubKey: pubClient,
+				Sign:   func(msg []byte) ([]byte, error) { return ed25519.Sign(privClient, msg), nil },
+				Verify: func(_ peer.ID, gotAlg uint32, gotPub, msg, sig []byte) error {
+					if gotAlg != algID || !bytes.Equal(gotPub, pubServer) || !ed25519.Verify(pubServer, msg, sig) {
+						return errors.New("server verify failed")
+					}
+					return nil
+				},
+			}),
+		)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, goodHost.Close()) }()
+
+		require.NoError(t, goodHost.Connect(ctx, serverHost.Info()))
+		infoS, okS := goodHost.PeerPQIdentity(serverHost.host.ID())
+		require.True(t, okS)
+		require.True(t, infoS.PQAuthenticated)
+		infoC, okC := serverHost.PeerPQIdentity(goodHost.host.ID())
+		require.True(t, okC)
+		require.True(t, infoC.PQAuthenticated)
+		require.Equal(t, int32(2), serverSignCount.Load())
+	}
+
+	t.Run("ConfiguredLimitRejectsExcessAndRecovers", func(t *testing.T) {
+		runQuotaTest(t, 2, WithMaxConcurrentPQInboundAuth(2))
+	})
+
+	t.Run("DefaultQuota32RejectsExcessAndRecovers", func(t *testing.T) {
+		require.Equal(t, 32, defaultMaxConcurrentPQInboundAuth)
+		runQuotaTest(t, defaultMaxConcurrentPQInboundAuth)
 	})
 }
 

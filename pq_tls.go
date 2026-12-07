@@ -32,19 +32,22 @@ const (
 	// channel-binding material for mutual post-quantum peer authentication.
 	PQTLSExporterLabel = "EXPORTER-iotex-p2p-pq-v1"
 
-	defaultPQAuthTimeout = 10 * time.Second
-	pqExporterLen        = 32
-	maxPQAuthFrameSize   = 64 * 1024 // 64 KiB total wire frame bound (including 4-byte length prefix)
-	pqAuthFrameHeaderLen = 4
-	minPQAuthPayloadLen  = 12 // algID(4) + pubKeyLen(4) + sigLen(4)
-	maxPQAuthPayloadLen  = maxPQAuthFrameSize - pqAuthFrameHeaderLen
-	pqAuthAckByte        = byte(0x01)
+	defaultPQAuthTimeout              = 10 * time.Second
+	defaultPQPreAuthReadTimeout       = 5 * time.Second
+	defaultMaxConcurrentPQInboundAuth = 32
+	pqExporterLen                     = 32
+	maxPQAuthFrameSize                = 64 * 1024 // 64 KiB total wire frame bound (including 4-byte length prefix)
+	pqAuthFrameHeaderLen              = 4
+	minPQAuthPayloadLen               = 12 // algID(4) + pubKeyLen(4) + sigLen(4)
+	maxPQAuthPayloadLen               = maxPQAuthFrameSize - pqAuthFrameHeaderLen
+	pqAuthAckByte                     = byte(0x01)
 )
 
 var (
-	errPQFrameTooLarge = errors.New("pq-tls: auth frame exceeds 64 KiB limit")
-	errInvalidPQFrame  = errors.New("pq-tls: invalid auth frame")
-	errPQAuthAckFailed = errors.New("pq-tls: invalid mutual auth acknowledgement")
+	errPQFrameTooLarge            = errors.New("pq-tls: auth frame exceeds 64 KiB limit")
+	errInvalidPQFrame             = errors.New("pq-tls: invalid auth frame")
+	errPQAuthAckFailed            = errors.New("pq-tls: invalid mutual auth acknowledgement")
+	errPQInboundAuthQuotaExceeded = errors.New("pq-tls: inbound pre-auth concurrency limit exceeded")
 )
 
 // PQPeerIdentityConfig configures optional mutual post-quantum peer authentication
@@ -60,6 +63,9 @@ type PQPeerIdentityConfig struct {
 	Verify func(peerID peer.ID, algID uint32, pubKey, msg, sig []byte) error
 	// HandshakeTimeout bounds the post-quantum mutual auth exchange. Defaults to 10s when <= 0.
 	HandshakeTimeout time.Duration
+	// PreAuthReadTimeout bounds inbound pre-authentication reads before the initiator is verified.
+	// Defaults to 5s when <= 0 and is always capped by HandshakeTimeout when set.
+	PreAuthReadTimeout time.Duration
 }
 
 // PQPeerInfo describes the verified post-quantum security state of a connected peer.
@@ -75,21 +81,23 @@ type PQPeerInfo struct {
 }
 
 type pqTLSOptions struct {
-	strict     bool
-	pqIdentity *PQPeerIdentityConfig
-	registry   *pqPeerRegistry
+	strict               bool
+	pqIdentity           *PQPeerIdentityConfig
+	registry             *pqPeerRegistry
+	maxInboundConcurrent int
 }
 
 type pqTLSTransport struct {
-	identity   *libp2ptls.Identity
-	localPeer  peer.ID
-	privKey    ci.PrivKey
-	muxers     []protocol.ID
-	protocolID protocol.ID
-	strict     bool
-	pqIdentity *PQPeerIdentityConfig
-	registry   *pqPeerRegistry
-	connSeq    atomic.Uint64
+	identity       *libp2ptls.Identity
+	localPeer      peer.ID
+	privKey        ci.PrivKey
+	muxers         []protocol.ID
+	protocolID     protocol.ID
+	strict         bool
+	pqIdentity     *PQPeerIdentityConfig
+	registry       *pqPeerRegistry
+	inboundAuthSem chan struct{}
+	connSeq        atomic.Uint64
 }
 
 var _ sec.SecureTransport = (*pqTLSTransport)(nil)
@@ -105,6 +113,13 @@ func newPQTLSTransport(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer
 		if err := validatePQPeerIdentityConfig(opts.pqIdentity); err != nil {
 			return nil, err
 		}
+	}
+	if opts.maxInboundConcurrent < 0 {
+		return nil, errors.New("pq-tls: max concurrent inbound auth must be non-negative")
+	}
+	maxInboundConcurrent := opts.maxInboundConcurrent
+	if maxInboundConcurrent == 0 {
+		maxInboundConcurrent = defaultMaxConcurrentPQInboundAuth
 	}
 	localPeer, err := peer.IDFromPrivateKey(key)
 	if err != nil {
@@ -123,14 +138,15 @@ func newPQTLSTransport(id protocol.ID, key ci.PrivKey, muxers []tptu.StreamMuxer
 		pqIDCopy = clonePQPeerIdentityConfig(opts.pqIdentity)
 	}
 	return &pqTLSTransport{
-		identity:   identity,
-		localPeer:  localPeer,
-		privKey:    key,
-		muxers:     muxerIDs,
-		protocolID: id,
-		strict:     opts.strict,
-		pqIdentity: pqIDCopy,
-		registry:   opts.registry,
+		identity:       identity,
+		localPeer:      localPeer,
+		privKey:        key,
+		muxers:         muxerIDs,
+		protocolID:     id,
+		strict:         opts.strict,
+		pqIdentity:     pqIDCopy,
+		registry:       opts.registry,
+		inboundAuthSem: make(chan struct{}, maxInboundConcurrent),
 	}, nil
 }
 
@@ -139,6 +155,13 @@ func (t *pqTLSTransport) ID() protocol.ID {
 }
 
 func (t *pqTLSTransport) SecureInbound(ctx context.Context, insecure net.Conn, p peer.ID) (sec.SecureConn, error) {
+	release, err := t.acquireInboundAuthSlot()
+	if err != nil {
+		_ = insecure.Close()
+		return nil, err
+	}
+	defer release()
+
 	config, keyCh := t.newTLSConfig(p)
 	muxers := t.muxerStrings()
 	getConfigForClient := config.GetConfigForClient
@@ -205,6 +228,14 @@ func (t *pqTLSTransport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh
 		}
 	}()
 
+	var preAuthDeadline time.Time
+	if isServer {
+		preAuthDeadline = clampDeadlineToContext(ctx, time.Now().Add(t.preAuthReadTimeout()))
+		if err := tlsConn.SetDeadline(preAuthDeadline); err != nil {
+			return nil, fmt.Errorf("pq-tls: set pre-auth deadline: %w", err)
+		}
+	}
+
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
@@ -240,21 +271,21 @@ func (t *pqTLSTransport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh
 		remotePQPubKey  []byte
 	)
 	if t.pqIdentity != nil {
-		timeout := t.pqIdentity.HandshakeTimeout
-		if timeout <= 0 {
-			timeout = defaultPQAuthTimeout
-		}
-		deadline := time.Now().Add(timeout)
-		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
-		}
-		if err := tlsConn.SetDeadline(deadline); err != nil {
-			return nil, fmt.Errorf("pq-tls: set handshake deadline: %w", err)
+		overallDeadline := clampDeadlineToContext(ctx, time.Now().Add(t.authTimeout()))
+		if isServer && overallDeadline.Before(preAuthDeadline) {
+			preAuthDeadline = overallDeadline
 		}
 		stopAfter := context.AfterFunc(ctx, func() {
 			_ = tlsConn.Close()
 		})
-		remoteAlgID, remotePQPubKey, err = t.exchangeAndVerifyPQAuth(tlsConn, &state, remotePeerID, isServer)
+		remoteAlgID, remotePQPubKey, err = t.exchangeAndVerifyPQAuth(
+			tlsConn,
+			&state,
+			remotePeerID,
+			isServer,
+			preAuthDeadline,
+			overallDeadline,
+		)
 		if !stopAfter() {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -271,6 +302,10 @@ func (t *pqTLSTransport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh
 			return nil, fmt.Errorf("pq-tls: clear handshake deadline: %w", err)
 		}
 		pqAuthenticated = true
+	} else if isServer {
+		if err := tlsConn.SetDeadline(time.Time{}); err != nil {
+			return nil, fmt.Errorf("pq-tls: clear pre-auth deadline: %w", err)
+		}
 	}
 
 	nextProto := state.NegotiatedProtocol
@@ -309,47 +344,69 @@ func (t *pqTLSTransport) handshake(ctx context.Context, tlsConn *tls.Conn, keyCh
 	}, nil
 }
 
+func (t *pqTLSTransport) acquireInboundAuthSlot() (func(), error) {
+	if t.inboundAuthSem == nil {
+		return func() {}, nil
+	}
+	select {
+	case t.inboundAuthSem <- struct{}{}:
+		return func() {
+			<-t.inboundAuthSem
+		}, nil
+	default:
+		return nil, errPQInboundAuthQuotaExceeded
+	}
+}
+
+func (t *pqTLSTransport) authTimeout() time.Duration {
+	if t.pqIdentity != nil && t.pqIdentity.HandshakeTimeout > 0 {
+		return t.pqIdentity.HandshakeTimeout
+	}
+	return defaultPQAuthTimeout
+}
+
+func (t *pqTLSTransport) preAuthReadTimeout() time.Duration {
+	timeout := defaultPQPreAuthReadTimeout
+	if t.pqIdentity != nil {
+		if t.pqIdentity.PreAuthReadTimeout > 0 {
+			timeout = t.pqIdentity.PreAuthReadTimeout
+		}
+		if authTO := t.authTimeout(); authTO < timeout {
+			timeout = authTO
+		}
+	}
+	return timeout
+}
+
+func clampDeadlineToContext(ctx context.Context, d time.Time) time.Time {
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(d) {
+		return ctxDeadline
+	}
+	return d
+}
+
+// exchangeAndVerifyPQAuth enforces strict initiator-first mutual authentication:
+// the initiator signs and sends its exporter-bound frame first, and the responder
+// reads and verifies the initiator's frame under a pre-auth deadline before
+// invoking its local Sign callback.
 func (t *pqTLSTransport) exchangeAndVerifyPQAuth(
 	tlsConn *tls.Conn,
 	state *tls.ConnectionState,
 	remotePeerID peer.ID,
 	isServer bool,
+	preAuthDeadline time.Time,
+	overallDeadline time.Time,
 ) (uint32, []byte, error) {
-	localRole, remoteRole := "client", "server"
-	if isServer {
-		localRole, remoteRole = "server", "client"
-	}
-
-	localCtx := buildPQBindingContext(t.localPeer, remotePeerID, localRole)
-	localEKM, err := state.ExportKeyingMaterial(PQTLSExporterLabel, localCtx, pqExporterLen)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: export local keying material: %w", err)
-	}
-	localSig, err := t.pqIdentity.Sign(localEKM)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: sign channel binding: %w", err)
-	}
-	localFrame, err := encodePQAuthFrame(t.pqIdentity.AlgID, t.pqIdentity.PubKey, localSig)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: encode auth frame: %w", err)
-	}
-
-	remoteCtx := buildPQBindingContext(remotePeerID, t.localPeer, remoteRole)
-	remoteEKM, err := state.ExportKeyingMaterial(PQTLSExporterLabel, remoteCtx, pqExporterLen)
-	if err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: export remote keying material: %w", err)
-	}
-
 	if !isServer {
-		if err := writeFull(tlsConn, localFrame); err != nil {
-			return 0, nil, fmt.Errorf("pq-tls: write client auth frame: %w", err)
+		if err := tlsConn.SetDeadline(overallDeadline); err != nil {
+			return 0, nil, fmt.Errorf("pq-tls: set handshake deadline: %w", err)
 		}
-		remoteAlgID, remotePubKey, remoteSig, err := readPQAuthFrame(tlsConn)
+		if err := t.signAndWritePQAuthFrame(tlsConn, state, remotePeerID, "client"); err != nil {
+			return 0, nil, err
+		}
+		remoteAlgID, remotePubKey, err := t.readAndVerifyPQAuthFrame(tlsConn, state, remotePeerID, "server")
 		if err != nil {
-			return 0, nil, fmt.Errorf("pq-tls: read server auth frame: %w", err)
-		}
-		if err := t.pqIdentity.Verify(remotePeerID, remoteAlgID, remotePubKey, remoteEKM, remoteSig); err != nil {
-			return 0, nil, fmt.Errorf("pq-tls: verify server identity: %w", err)
+			return 0, nil, err
 		}
 		if err := writeFull(tlsConn, []byte{pqAuthAckByte}); err != nil {
 			return 0, nil, fmt.Errorf("pq-tls: write client auth ack: %w", err)
@@ -357,15 +414,18 @@ func (t *pqTLSTransport) exchangeAndVerifyPQAuth(
 		return remoteAlgID, remotePubKey, nil
 	}
 
-	remoteAlgID, remotePubKey, remoteSig, err := readPQAuthFrame(tlsConn)
+	if err := tlsConn.SetDeadline(preAuthDeadline); err != nil {
+		return 0, nil, fmt.Errorf("pq-tls: set pre-auth deadline: %w", err)
+	}
+	remoteAlgID, remotePubKey, err := t.readAndVerifyPQAuthFrame(tlsConn, state, remotePeerID, "client")
 	if err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: read client auth frame: %w", err)
+		return 0, nil, err
 	}
-	if err := t.pqIdentity.Verify(remotePeerID, remoteAlgID, remotePubKey, remoteEKM, remoteSig); err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: verify client identity: %w", err)
+	if err := tlsConn.SetDeadline(overallDeadline); err != nil {
+		return 0, nil, fmt.Errorf("pq-tls: set handshake deadline: %w", err)
 	}
-	if err := writeFull(tlsConn, localFrame); err != nil {
-		return 0, nil, fmt.Errorf("pq-tls: write server auth frame: %w", err)
+	if err := t.signAndWritePQAuthFrame(tlsConn, state, remotePeerID, "server"); err != nil {
+		return 0, nil, err
 	}
 	var ack [1]byte
 	if _, err := io.ReadFull(tlsConn, ack[:]); err != nil {
@@ -373,6 +433,52 @@ func (t *pqTLSTransport) exchangeAndVerifyPQAuth(
 	}
 	if ack[0] != pqAuthAckByte {
 		return 0, nil, errPQAuthAckFailed
+	}
+	return remoteAlgID, remotePubKey, nil
+}
+
+func (t *pqTLSTransport) signAndWritePQAuthFrame(
+	tlsConn *tls.Conn,
+	state *tls.ConnectionState,
+	remotePeerID peer.ID,
+	localRole string,
+) error {
+	localCtx := buildPQBindingContext(t.localPeer, remotePeerID, localRole)
+	localEKM, err := state.ExportKeyingMaterial(PQTLSExporterLabel, localCtx, pqExporterLen)
+	if err != nil {
+		return fmt.Errorf("pq-tls: export local keying material: %w", err)
+	}
+	localSig, err := t.pqIdentity.Sign(localEKM)
+	if err != nil {
+		return fmt.Errorf("pq-tls: sign channel binding: %w", err)
+	}
+	localFrame, err := encodePQAuthFrame(t.pqIdentity.AlgID, t.pqIdentity.PubKey, localSig)
+	if err != nil {
+		return fmt.Errorf("pq-tls: encode auth frame: %w", err)
+	}
+	if err := writeFull(tlsConn, localFrame); err != nil {
+		return fmt.Errorf("pq-tls: write %s auth frame: %w", localRole, err)
+	}
+	return nil
+}
+
+func (t *pqTLSTransport) readAndVerifyPQAuthFrame(
+	tlsConn *tls.Conn,
+	state *tls.ConnectionState,
+	remotePeerID peer.ID,
+	remoteRole string,
+) (uint32, []byte, error) {
+	remoteAlgID, remotePubKey, remoteSig, err := readPQAuthFrame(tlsConn)
+	if err != nil {
+		return 0, nil, fmt.Errorf("pq-tls: read %s auth frame: %w", remoteRole, err)
+	}
+	remoteCtx := buildPQBindingContext(remotePeerID, t.localPeer, remoteRole)
+	remoteEKM, err := state.ExportKeyingMaterial(PQTLSExporterLabel, remoteCtx, pqExporterLen)
+	if err != nil {
+		return 0, nil, fmt.Errorf("pq-tls: export remote keying material: %w", err)
+	}
+	if err := t.pqIdentity.Verify(remotePeerID, remoteAlgID, remotePubKey, remoteEKM, remoteSig); err != nil {
+		return 0, nil, fmt.Errorf("pq-tls: verify %s identity: %w", remoteRole, err)
 	}
 	return remoteAlgID, remotePubKey, nil
 }

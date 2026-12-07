@@ -45,36 +45,37 @@ type (
 
 	// Config enumerates the configs required by a host
 	Config struct {
-		ProtocolID               protocol.ID           `yaml:"protocolID "`
-		HostName                 string                `yaml:"hostName"`
-		Port                     int                   `yaml:"port"`
-		ExternalHostName         string                `yaml:"externalHostName"`
-		ExternalPort             int                   `yaml:"externalPort"`
-		SecureIO                 bool                  `yaml:"secureIO"`
-		Gossip                   bool                  `yaml:"gossip"`
-		ConnectTimeout           time.Duration         `yaml:"connectTimeout"`
-		BlackListTimeout         time.Duration         `yaml:"blackListTimeout"`
-		MasterKey                string                `yaml:"masterKey"`
-		Relay                    string                `yaml:"relay"` // could be `active`, `nat`, `disable`
-		ConnLowWater             int                   `yaml:"connLowWater"`
-		ConnHighWater            int                   `yaml:"connHighWater"`
-		RateLimiterLRUSize       int                   `yaml:"rateLimiterLRUSize"`
-		BlockListLRUSize         int                   `yaml:"blockListLRUSize"`
-		BlockListErrorThreshold  int                   `yaml:"blockListErrorThreshold"`
-		BlockListCleanupInterval time.Duration         `yaml:"blockListCleanupInterval"`
-		ConnGracePeriod          time.Duration         `yaml:"connGracePeriod"`
-		EnableRateLimit          bool                  `yaml:"enableRateLimit"`
-		RateLimit                RateLimitConfig       `yaml:"rateLimit"`
-		PrivateNetworkPSK        string                `yaml:"privateNetworkPSK"`
-		GroupID                  string                `yaml:"groupID"`
-		MaxPeer                  int                   `yaml:"maxPeer"`
-		MaxMessageSize           int                   `yaml:"maxMessageSize"`
-		BlacklistTolerance       int                   `yaml:"blacklistTolerance"`
-		MaxConn                  int                   `yaml:"maxConn"`
-		MaxStreamPerPeer         int                   `yaml:"maxStreamPerPeer"`
-		EnablePQTLS              bool                  `yaml:"enablePQTLS"`
-		StrictPQTLS              bool                  `yaml:"strictPQTLS"`
-		PQPeerIdentity           *PQPeerIdentityConfig `yaml:"-"`
+		ProtocolID                 protocol.ID           `yaml:"protocolID "`
+		HostName                   string                `yaml:"hostName"`
+		Port                       int                   `yaml:"port"`
+		ExternalHostName           string                `yaml:"externalHostName"`
+		ExternalPort               int                   `yaml:"externalPort"`
+		SecureIO                   bool                  `yaml:"secureIO"`
+		Gossip                     bool                  `yaml:"gossip"`
+		ConnectTimeout             time.Duration         `yaml:"connectTimeout"`
+		BlackListTimeout           time.Duration         `yaml:"blackListTimeout"`
+		MasterKey                  string                `yaml:"masterKey"`
+		Relay                      string                `yaml:"relay"` // could be `active`, `nat`, `disable`
+		ConnLowWater               int                   `yaml:"connLowWater"`
+		ConnHighWater              int                   `yaml:"connHighWater"`
+		RateLimiterLRUSize         int                   `yaml:"rateLimiterLRUSize"`
+		BlockListLRUSize           int                   `yaml:"blockListLRUSize"`
+		BlockListErrorThreshold    int                   `yaml:"blockListErrorThreshold"`
+		BlockListCleanupInterval   time.Duration         `yaml:"blockListCleanupInterval"`
+		ConnGracePeriod            time.Duration         `yaml:"connGracePeriod"`
+		EnableRateLimit            bool                  `yaml:"enableRateLimit"`
+		RateLimit                  RateLimitConfig       `yaml:"rateLimit"`
+		PrivateNetworkPSK          string                `yaml:"privateNetworkPSK"`
+		GroupID                    string                `yaml:"groupID"`
+		MaxPeer                    int                   `yaml:"maxPeer"`
+		MaxMessageSize             int                   `yaml:"maxMessageSize"`
+		BlacklistTolerance         int                   `yaml:"blacklistTolerance"`
+		MaxConn                    int                   `yaml:"maxConn"`
+		MaxStreamPerPeer           int                   `yaml:"maxStreamPerPeer"`
+		EnablePQTLS                bool                  `yaml:"enablePQTLS"`
+		StrictPQTLS                bool                  `yaml:"strictPQTLS"`
+		MaxConcurrentPQInboundAuth int                   `yaml:"maxConcurrentPQInboundAuth"`
+		PQPeerIdentity             *PQPeerIdentityConfig `yaml:"-"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -309,6 +310,18 @@ func WithPQPeerIdentity(idCfg PQPeerIdentityConfig) Option {
 	}
 }
 
+// WithMaxConcurrentPQInboundAuth bounds the number of concurrent in-flight inbound
+// PQ-TLS pre-authentication handshakes. Defaults to 32 when unset.
+func WithMaxConcurrentPQInboundAuth(limit int) Option {
+	return func(cfg *Config) error {
+		if limit <= 0 {
+			return errors.New("pq-tls: max concurrent inbound auth must be greater than 0")
+		}
+		cfg.MaxConcurrentPQInboundAuth = limit
+		return nil
+	}
+}
+
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
 	host           core.Host
@@ -430,6 +443,10 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		opts = append(opts, libp2p.ResourceManager(rm))
 	}
 
+	if cfg.MaxConcurrentPQInboundAuth < 0 {
+		return nil, errors.New("pq-tls: max concurrent inbound auth must be non-negative")
+	}
+
 	if !cfg.SecureIO {
 		if cfg.EnablePQTLS || cfg.StrictPQTLS || cfg.PQPeerIdentity != nil {
 			return nil, errors.New("pq-tls options require SecureIO to be enabled")
@@ -440,9 +457,10 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 			return nil, err
 		}
 		pqOpts := pqTLSOptions{
-			strict:     cfg.StrictPQTLS,
-			pqIdentity: clonePQPeerIdentityConfig(cfg.PQPeerIdentity),
-			registry:   pqPeers,
+			strict:               cfg.StrictPQTLS,
+			pqIdentity:           clonePQPeerIdentityConfig(cfg.PQPeerIdentity),
+			registry:             pqPeers,
+			maxInboundConcurrent: cfg.MaxConcurrentPQInboundAuth,
 		}
 		opts = append(opts, libp2p.Security(string(PQTLSProtocolID), newPQTLSTransportConstructor(pqOpts)))
 		// Disable classical unauthenticated fallbacks when strict mode or mutual PQ peer identity is enabled,
