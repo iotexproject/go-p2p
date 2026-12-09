@@ -80,6 +80,7 @@ func newHardeningHost(t *testing.T) (*Host, *hardeningHost) {
 	h := &Host{host: raw, cfg: DefaultConfig, topics: make(map[string]bool),
 		unicastLimiter: cache, blacklist: bl,
 		peerManager: pm}
+	h.cfg.Unicast = h.cfg.Unicast.withDefaults(h.cfg.MaxMessageSize)
 	h.unicastHandlers = newUnicastHandlerPool(h.cfg.Unicast)
 	t.Cleanup(h.unicastHandlers.close)
 	return h, raw
