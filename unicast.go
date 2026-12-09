@@ -16,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/multiformats/go-multiaddr"
 	msmux "github.com/multiformats/go-multistream"
+	"github.com/multiformats/go-varint"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -50,11 +51,13 @@ type UnicastConfig struct {
 	// waiting or running at once.
 	HandlerQueuePerPeer int `yaml:"handlerQueuePerPeer"`
 	// HandlerQueueBytes is the total payload size of messages waiting or
-	// running. It must be at least MaxMessageSize.
+	// running. It must be at least MaxMessageSize. Zero means
+	// max(DefaultUnicastConfig.HandlerQueueBytes, 8*HandlerQueueBytesPerPeer).
 	HandlerQueueBytes int `yaml:"handlerQueueBytes"`
 	// HandlerQueueBytesPerPeer is the payload size of messages of one peer
 	// waiting or running. It must be at least MaxMessageSize. Zero means
-	// min(DefaultUnicastConfig.HandlerQueueBytesPerPeer, HandlerQueueBytes).
+	// max(DefaultUnicastConfig.HandlerQueueBytesPerPeer, 2*MaxMessageSize),
+	// capped at HandlerQueueBytes.
 	HandlerQueueBytesPerPeer int `yaml:"handlerQueueBytesPerPeer"`
 	// CloseTimeout is how long Host.Close waits for running callbacks after
 	// cancelling their context.
@@ -85,7 +88,10 @@ func WithUnicastConfig(ucfg UnicastConfig) Option {
 	}
 }
 
-func (c UnicastConfig) withDefaults() UnicastConfig {
+// withDefaults fills zero fields. Byte budgets that are not set follow the
+// max message size, so that raising only MaxMessageSize keeps a working
+// configuration with the default proportions.
+func (c UnicastConfig) withDefaults(maxMessageSize int) UnicastConfig {
 	d := DefaultUnicastConfig
 	if c.ReadTimeout == 0 {
 		c.ReadTimeout = d.ReadTimeout
@@ -108,22 +114,38 @@ func (c UnicastConfig) withDefaults() UnicastConfig {
 	if c.HandlerQueuePerPeer == 0 {
 		c.HandlerQueuePerPeer = d.HandlerQueuePerPeer
 	}
-	if c.HandlerQueueBytes == 0 {
-		c.HandlerQueueBytes = d.HandlerQueueBytes
-	}
 	if c.CloseTimeout == 0 {
 		c.CloseTimeout = d.CloseTimeout
 	}
 	if c.HandlerRunningPerPeer == 0 {
 		c.HandlerRunningPerPeer = max(1, min(d.HandlerRunningPerPeer, c.HandlerWorkers/2))
 	}
+	// A peer may queue at least two messages of the maximum size, and the
+	// total budget covers at least eight such peers.
+	perPeerBytes := max(d.HandlerQueueBytesPerPeer, 2*effectiveMaxMessageSize(maxMessageSize))
+	if c.HandlerQueueBytes == 0 {
+		perPeer := c.HandlerQueueBytesPerPeer
+		if perPeer <= 0 {
+			perPeer = perPeerBytes
+		}
+		c.HandlerQueueBytes = max(d.HandlerQueueBytes, 8*perPeer)
+	}
 	if c.HandlerQueueBytesPerPeer == 0 {
-		c.HandlerQueueBytesPerPeer = min(d.HandlerQueueBytesPerPeer, c.HandlerQueueBytes)
+		c.HandlerQueueBytesPerPeer = min(perPeerBytes, c.HandlerQueueBytes)
 	}
 	return c
 }
 
+// effectiveMaxMessageSize returns the max message size the host enforces.
+func effectiveMaxMessageSize(size int) int {
+	if size <= 0 {
+		return DefaultConfig.MaxMessageSize
+	}
+	return size
+}
+
 func (c UnicastConfig) validate(maxMessageSize int) error {
+	maxMessageSize = effectiveMaxMessageSize(maxMessageSize)
 	switch {
 	case c.ReadTimeout < 0, c.WriteTimeout < 0, c.CloseTimeout < 0:
 		return errors.New("unicast timeouts must not be negative")
@@ -213,10 +235,7 @@ func (h *Host) readUnicastStream(stream core.Stream) ([]byte, bool) {
 		_ = stream.Reset()
 		return nil, false
 	}
-	maxMsgSize := h.cfg.MaxMessageSize
-	if maxMsgSize <= 0 {
-		maxMsgSize = DefaultConfig.MaxMessageSize
-	}
+	maxMsgSize := effectiveMaxMessageSize(h.cfg.MaxMessageSize)
 	data, err := io.ReadAll(io.LimitReader(stream, int64(maxMsgSize)+1))
 	if err != nil {
 		Logger().Error("Error when subscribing a unicast message.", zap.Error(err))
@@ -349,18 +368,58 @@ func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic stri
 	if err = stream.SetProtocol(protocol.ID(topic)); err != nil {
 		return abort(UnicastPhaseOpen, err)
 	}
-	// Negotiate eagerly so that the result is known before the message is
-	// reported as sent, whatever the peerstore has cached for the peer.
-	if failure, err := negotiateUnicastProtocol(stream, protocol.ID(topic)); err != nil {
-		uerr := abort(UnicastPhaseNegotiate, err).(*UnicastError)
-		if failure != "" && ctx.Err() == nil {
-			uerr.Negotiation = failure
+	// The protocol answer is always checked before the message is reported
+	// as sent, whatever the peerstore has cached for the peer.
+	proto := protocol.ID(topic)
+	if _, err = stream.Write(negotiationProposal(proto)); err != nil {
+		return abort(UnicastPhaseNegotiate, err)
+	}
+	answer := make(chan negotiationResult, 1)
+	readAnswer := func() {
+		failure, err := readNegotiationAnswer(stream, proto)
+		answer <- negotiationResult{failure, err}
+	}
+	negotiationFailed := func(res negotiationResult) error {
+		uerr := abort(UnicastPhaseNegotiate, res.err).(*UnicastError)
+		if res.failure != "" && ctx.Err() == nil {
+			uerr.Negotiation = res.failure
 			uerr.PeerFault = h.authenticatedDirect(stream.Conn(), target.ID)
 		}
 		return uerr
 	}
+	if len(data) <= eagerNegotiationMaxPayload {
+		// A small payload is written in one go, so waiting for the answer
+		// first costs no more than the go-multistream lazy client, whose
+		// Close waits for the answer too. The answer is then read before the
+		// peer can react to the payload, for example with a reset.
+		readAnswer()
+		res := <-answer
+		if res.err != nil {
+			return negotiationFailed(res)
+		}
+		answer <- res
+	} else {
+		// A large payload is written while the answer is read, so that the
+		// handshake round trip overlaps the transfer as with the lazy
+		// client. A peer that rejects the protocol and resets the stream
+		// before the answer is read is reported as an I/O error and not
+		// counted.
+		go readAnswer()
+	}
 	if _, err = stream.Write(data); err != nil {
-		return abort(UnicastPhaseWrite, err)
+		// The peer may have rejected the protocol and then closed the
+		// stream; report the rejection if it was received in full. The
+		// reset in abort ends the reader if it is still waiting.
+		werr := abort(UnicastPhaseWrite, err)
+		if res := <-answer; res.err != nil && res.failure != "" {
+			return negotiationFailed(res)
+		}
+		return werr
+	}
+	// The read side must stay open until the answer is read, so wait for it
+	// before closing. The stream deadline and the ctx reset bound the wait.
+	if res := <-answer; res.err != nil {
+		return negotiationFailed(res)
 	}
 	if err = stream.Close(); err != nil {
 		return abort(UnicastPhaseClose, err)
@@ -371,6 +430,10 @@ func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic stri
 	}
 	return nil
 }
+
+// eagerNegotiationMaxPayload is the largest payload for which Unicast waits
+// for the protocol answer before writing it.
+const eagerNegotiationMaxPayload = 64 << 10
 
 // plaintextSecurityID is the protocol ID of libp2p's insecure transport. It is
 // spelled out because the package that declares it moved between versions.
@@ -399,21 +462,37 @@ func (h *Host) authenticatedDirect(conn network.Conn, target peer.ID) bool {
 // NegotiationFailure only when the peer sent a complete answer that rejects
 // the protocol or is malformed; I/O errors leave it empty.
 func negotiateUnicastProtocol(rw io.ReadWriter, proto protocol.ID) (NegotiationFailure, error) {
+	if _, err := rw.Write(negotiationProposal(proto)); err != nil {
+		return "", err
+	}
+	return readNegotiationAnswer(rw, proto)
+}
+
+type negotiationResult struct {
+	failure NegotiationFailure
+	err     error
+}
+
+// negotiationProposal is the multistream header followed by the protocol.
+func negotiationProposal(proto protocol.ID) []byte {
 	var buf bytes.Buffer
 	writeDelimited(&buf, msmux.ProtocolID)
 	writeDelimited(&buf, string(proto))
-	if _, err := rw.Write(buf.Bytes()); err != nil {
-		return "", err
-	}
-	r := &negotiationReader{r: rw}
-	header, failure, err := r.readToken()
+	return buf.Bytes()
+}
+
+// readNegotiationAnswer reads the responder's header and its answer to the
+// proposal. See negotiateUnicastProtocol for the meaning of the results.
+func readNegotiationAnswer(r io.Reader, proto protocol.ID) (NegotiationFailure, error) {
+	nr := &negotiationReader{r: r}
+	header, failure, err := nr.readToken()
 	if err != nil {
 		return failure, err
 	}
 	if header != msmux.ProtocolID {
 		return NegotiationBadHeader, errors.Errorf("got header %q", header)
 	}
-	answer, failure, err := r.readToken()
+	answer, failure, err := nr.readToken()
 	if err != nil {
 		return failure, err
 	}
@@ -453,23 +532,14 @@ func (n *negotiationReader) ReadByte() (byte, error) {
 	return b[0], nil
 }
 
-// readLength reads the uvarint length prefix of a negotiation message.
+// readLength reads the uvarint length prefix of a negotiation message with
+// the same rules as go-multistream: minimal encoding, at most 63 bits.
 func (n *negotiationReader) readLength() (uint64, NegotiationFailure, error) {
-	var x uint64
-	for i := 0; i < binary.MaxVarintLen64; i++ {
-		b, err := n.ReadByte()
-		if err != nil {
-			return 0, "", err
-		}
-		if b < 0x80 {
-			if i == binary.MaxVarintLen64-1 && b > 1 {
-				break
-			}
-			return x | uint64(b)<<(7*i), "", nil
-		}
-		x |= uint64(b&0x7f) << (7 * i)
+	length, err := varint.ReadUvarint(n)
+	if errors.Is(err, varint.ErrOverflow) || errors.Is(err, varint.ErrNotMinimal) {
+		return 0, NegotiationMalformed, err
 	}
-	return 0, NegotiationMalformed, errors.New("negotiation length prefix overflows")
+	return length, "", err
 }
 
 func (n *negotiationReader) readToken() (string, NegotiationFailure, error) {

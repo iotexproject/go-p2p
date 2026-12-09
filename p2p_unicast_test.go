@@ -18,6 +18,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/multiformats/go-multiaddr"
 	msmux "github.com/multiformats/go-multistream"
+	"github.com/multiformats/go-varint"
 	"github.com/stretchr/testify/require"
 )
 
@@ -303,7 +304,7 @@ func newBudgetHost(t *testing.T, ucfg UnicastConfig) (*Host, *hardeningHost) {
 	h, raw := newHardeningHost(t)
 	h.unicastHandlers.close()
 	h.cfg.MaxMessageSize = 32
-	h.cfg.Unicast = ucfg.withDefaults()
+	h.cfg.Unicast = ucfg.withDefaults(h.cfg.MaxMessageSize)
 	require.NoError(t, h.cfg.Unicast.validate(h.cfg.MaxMessageSize))
 	h.unicastHandlers = newUnicastHandlerPool(h.cfg.Unicast)
 	t.Cleanup(h.unicastHandlers.close)
@@ -534,6 +535,46 @@ func TestUnicastConfigValidation(t *testing.T) {
 		})
 	}
 
+	// Raising only MaxMessageSize derives the byte budgets from it.
+	for _, tc := range []struct {
+		name            string
+		maxMsg          int
+		perPeer, global int
+	}{
+		{"default message size", 0, 32 << 20, 256 << 20},
+		{"64 MiB messages", 64 << 20, 128 << 20, 1 << 30},
+		{"20 MiB messages", 20 << 20, 40 << 20, 320 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []Option{SecureIO()}
+			if tc.maxMsg > 0 {
+				opts = append(opts, WithMaxMessageSize(tc.maxMsg))
+			}
+			h := newUnicastTestHost(t, "derived", opts...)
+			require.Equal(t, tc.perPeer, h.cfg.Unicast.HandlerQueueBytesPerPeer)
+			require.Equal(t, tc.global, h.cfg.Unicast.HandlerQueueBytes)
+			// A message of the maximum size can be queued.
+			size := effectiveMaxMessageSize(tc.maxMsg)
+			require.True(t, h.unicastHandlers.submit("p", size, func(context.Context) {}))
+			waitUnicastHandlersIdle(t, h)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"explicit per-peer budget below message size", []Option{WithMaxMessageSize(64 << 20), WithUnicastConfig(UnicastConfig{HandlerQueueBytesPerPeer: 32 << 20})}},
+		{"explicit total budget below message size", []Option{WithMaxMessageSize(64 << 20), WithUnicastConfig(UnicastConfig{HandlerQueueBytes: 40 << 20})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewHost(ctx, append([]Option{Port(0), MasterKey(t.Name()), SecureIO()}, tc.opts...)...)
+			require.Error(t, err)
+		})
+	}
+	// An explicit total budget caps the derived per-peer budget.
+	h2 := newUnicastTestHost(t, "capped", SecureIO(), WithMaxMessageSize(64<<20), WithUnicastConfig(UnicastConfig{HandlerQueueBytes: 100 << 20}))
+	require.Equal(t, 100<<20, h2.cfg.Unicast.HandlerQueueBytesPerPeer)
+
 	h := newUnicastTestHost(t, "defaults", SecureIO(), WithUnicastConfig(UnicastConfig{HandlerWorkers: 2}), WithPeerBlockListSize(16))
 	want := DefaultUnicastConfig
 	want.HandlerWorkers = 2
@@ -706,6 +747,13 @@ func TestNegotiateUnicastProtocol(t *testing.T) {
 		{"no newline", bytes.NewReader([]byte{3, 'a', 'b', 'c'}), NegotiationMalformed, true},
 		{"empty message", bytes.NewReader([]byte{0}), NegotiationMalformed, true},
 		{"length overflow", bytes.NewReader(bytes.Repeat([]byte{0xff}, 11)), NegotiationMalformed, true},
+		// go-multistream reads lengths with go-varint: minimal encoding only,
+		// at most 9 bytes / 63 bits.
+		{"non-minimal length", bytes.NewReader([]byte{0x81, 0x00, '\n'}), NegotiationMalformed, true},
+		{"ten-byte length", bytes.NewReader(append(bytes.Repeat([]byte{0x80}, 9), 0x01)), NegotiationMalformed, true},
+		{"nine-byte continuation", bytes.NewReader(bytes.Repeat([]byte{0x80}, 9)), NegotiationMalformed, true},
+		{"max uint63 length", bytes.NewReader(append(bytes.Repeat([]byte{0xff}, 8), 0x7f)), NegotiationMalformed, true},
+		{"truncated length", bytes.NewReader([]byte{0x81}), "", true},
 		{"eof", bytes.NewReader(nil), "", true},
 		{"truncated", bytes.NewReader([]byte{5, 'a'}), "", true},
 		{"truncated after header", bytes.NewReader(delimited(msmux.ProtocolID)), "", true},
@@ -716,8 +764,15 @@ func TestNegotiateUnicastProtocol(t *testing.T) {
 			failure, err := negotiateUnicastProtocol(s, proto)
 			require.Equal(t, tc.failure, failure)
 			require.Equal(t, tc.wantErr, err != nil, "%v", err)
-			if tc.name == "reset" {
+			switch tc.name {
+			case "reset":
 				require.ErrorIs(t, err, network.ErrReset)
+			case "non-minimal length":
+				require.ErrorIs(t, err, varint.ErrNotMinimal)
+			case "ten-byte length", "nine-byte continuation":
+				require.ErrorIs(t, err, varint.ErrOverflow)
+			case "max uint63 length":
+				require.ErrorIs(t, err, msmux.ErrTooLarge)
 			}
 			// The request is a standard multistream proposal.
 			header, err := msmux.ReadNextToken[string](&s.Buffer)
@@ -733,32 +788,62 @@ func TestNegotiateUnicastProtocol(t *testing.T) {
 // A protocol cached in the peerstore and later removed by the peer is still
 // detected: the send fails, counts, and does not clear earlier failures.
 func TestUnicastCachedProtocolRemovedCounts(t *testing.T) {
-	a := newUnicastTestHost(t, "a", SecureIO())
-	b := newUnicastTestHost(t, "b", SecureIO())
-	connectUnicastTestHosts(t, a, b)
-	const topic = "cached"
-	require.NoError(t, b.AddUnicastPubSub(topic, func(context.Context, peer.AddrInfo, []byte) error { return nil }))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	require.NoError(t, a.Unicast(ctx, b.Info(), topic, []byte("x")))
-	b.host.RemoveStreamHandler(topic)
-	require.NoError(t, a.host.Peerstore().AddProtocols(b.Info().ID, topic))
-	for i := 1; i <= DefaultConfig.BlacklistTolerance; i++ {
-		err := a.Unicast(ctx, b.Info(), topic, []byte("x"))
-		var uerr *UnicastError
-		require.ErrorAs(t, err, &uerr)
-		require.Equal(t, UnicastPhaseNegotiate, uerr.Phase)
-		require.Equal(t, NegotiationNotSupported, uerr.Negotiation)
-		require.True(t, uerr.PeerFault)
-		require.True(t, hasBlockEntry(a, b.Info().ID))
+	setup := func(t *testing.T) (*Host, *Host, context.Context) {
+		a := newUnicastTestHost(t, "a", SecureIO())
+		b := newUnicastTestHost(t, "b", SecureIO())
+		connectUnicastTestHosts(t, a, b)
+		const topic = "cached"
+		require.NoError(t, b.AddUnicastPubSub(topic, func(context.Context, peer.AddrInfo, []byte) error { return nil }))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		require.NoError(t, a.Unicast(ctx, b.Info(), topic, []byte("x")))
+		b.host.RemoveStreamHandler(topic)
+		require.NoError(t, a.host.Peerstore().AddProtocols(b.Info().ID, topic))
+		return a, b, ctx
 	}
-	require.True(t, a.peerManager.Blocked(b.Info().ID))
+	// Payloads up to eagerNegotiationMaxPayload wait for the answer first, so
+	// the rejection is always seen. A zero byte payload makes the peer reset
+	// right after rejecting, which a pipelined read could miss.
+	for _, size := range []int{1, eagerNegotiationMaxPayload} {
+		t.Run(fmt.Sprintf("payload=%d", size), func(t *testing.T) {
+			a, b, ctx := setup(t)
+			for i := 1; i <= DefaultConfig.BlacklistTolerance; i++ {
+				err := a.Unicast(ctx, b.Info(), "cached", make([]byte, size))
+				var uerr *UnicastError
+				require.ErrorAs(t, err, &uerr)
+				require.Equal(t, UnicastPhaseNegotiate, uerr.Phase, err.Error())
+				require.Equal(t, NegotiationNotSupported, uerr.Negotiation, "attempt %d: %v", i, err)
+				require.True(t, uerr.PeerFault)
+				require.True(t, hasBlockEntry(a, b.Info().ID))
+			}
+			require.True(t, a.peerManager.Blocked(b.Info().ID))
+		})
+	}
+	// A larger payload is pipelined. The send never succeeds, never clears
+	// earlier failures, and a rejection that is read is classified.
+	t.Run("pipelined payload", func(t *testing.T) {
+		a, b, ctx := setup(t)
+		a.peerManager.TryBlockPeer(b.Info().ID)
+		for i := 0; i < 10; i++ {
+			err := a.Unicast(ctx, b.Info(), "cached", make([]byte, 4<<20))
+			var uerr *UnicastError
+			require.ErrorAs(t, err, &uerr)
+			if uerr.Negotiation != "" {
+				require.Equal(t, NegotiationNotSupported, uerr.Negotiation)
+				require.Equal(t, UnicastPhaseNegotiate, uerr.Phase)
+			}
+			require.True(t, hasBlockEntry(a, b.Info().ID))
+			if a.peerManager.Blocked(b.Info().ID) {
+				break
+			}
+		}
+	})
 }
 
 // A peer whose callbacks do not return holds at most HandlerRunningPerPeer
 // workers; other peers' messages still run.
 func TestUnicastHandlerSlowPeerDoesNotBlockOthers(t *testing.T) {
-	cfg := (UnicastConfig{HandlerWorkers: 4, HandlerRunningPerPeer: 2, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults()
+	cfg := (UnicastConfig{HandlerWorkers: 4, HandlerRunningPerPeer: 2, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults(32)
 	p := newUnicastHandlerPool(cfg)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release); p.close() })
@@ -781,7 +866,7 @@ func TestUnicastHandlerSlowPeerDoesNotBlockOthers(t *testing.T) {
 
 // Workers take peers in turn.
 func TestUnicastHandlerRoundRobin(t *testing.T) {
-	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults()
+	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults(32)
 	p := newUnicastHandlerPool(cfg)
 	t.Cleanup(p.close)
 	step := make(chan struct{})
@@ -818,7 +903,7 @@ func TestUnicastHandlerRoundRobin(t *testing.T) {
 // are still admitted.
 func TestUnicastHandlerPerPeerBytes(t *testing.T) {
 	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 8, HandlerQueuePerPeer: 8,
-		HandlerQueueBytes: 160, HandlerQueueBytesPerPeer: 64}).withDefaults()
+		HandlerQueueBytes: 160, HandlerQueueBytesPerPeer: 64}).withDefaults(32)
 	require.NoError(t, cfg.validate(32))
 	p := newUnicastHandlerPool(cfg)
 	release := make(chan struct{})
@@ -836,7 +921,7 @@ func TestUnicastHandlerPerPeerBytes(t *testing.T) {
 
 // Close racing with submit leaves no message or budget behind.
 func TestUnicastHandlerConcurrentSubmitClose(t *testing.T) {
-	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 8, HandlerQueuePerPeer: 9, CloseTimeout: time.Second}).withDefaults()
+	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 8, HandlerQueuePerPeer: 9, CloseTimeout: time.Second}).withDefaults(32)
 	for round := 0; round < 1000; round++ {
 		p := newUnicastHandlerPool(cfg)
 		start := make(chan struct{})

@@ -119,7 +119,9 @@ var (
 		MaxMessageSize:           12582912, // 12MB
 		BlacklistTolerance:       3,
 		PeerBlockListSize:        defaultMaxBlacklistEntries,
-		Unicast:                  DefaultUnicastConfig,
+		// Zero fields of Unicast take their defaults in NewHost; byte budgets
+		// are derived from MaxMessageSize there.
+		Unicast: UnicastConfig{},
 	}
 
 	// DefaultRatelimitConfig is the default rate limit config
@@ -331,7 +333,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 			return nil, err
 		}
 	}
-	cfg.Unicast = cfg.Unicast.withDefaults()
+	cfg.Unicast = cfg.Unicast.withDefaults(cfg.MaxMessageSize)
 	if err := cfg.Unicast.validate(cfg.MaxMessageSize); err != nil {
 		return nil, err
 	}
