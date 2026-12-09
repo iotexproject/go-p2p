@@ -1,13 +1,17 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/multiformats/go-multiaddr"
@@ -33,6 +37,12 @@ type UnicastConfig struct {
 	MaxConcurrentReadsPerPeer int `yaml:"maxConcurrentReadsPerPeer"`
 	// HandlerWorkers is the number of unicast callbacks running at once.
 	HandlerWorkers int `yaml:"handlerWorkers"`
+	// HandlerRunningPerPeer is the number of callbacks of one peer running at
+	// once. Workers take messages from peers in turn, so a peer with slow
+	// callbacks holds at most this many workers. With more than one worker it
+	// must be below HandlerWorkers, so one peer always leaves a worker free.
+	// Zero means max(1, min(DefaultUnicastConfig.HandlerRunningPerPeer, HandlerWorkers/2)).
+	HandlerRunningPerPeer int `yaml:"handlerRunningPerPeer"`
 	// HandlerQueueSize is the number of received messages waiting for a
 	// worker. A message that does not fit is dropped and counted.
 	HandlerQueueSize int `yaml:"handlerQueueSize"`
@@ -42,6 +52,10 @@ type UnicastConfig struct {
 	// HandlerQueueBytes is the total payload size of messages waiting or
 	// running. It must be at least MaxMessageSize.
 	HandlerQueueBytes int `yaml:"handlerQueueBytes"`
+	// HandlerQueueBytesPerPeer is the payload size of messages of one peer
+	// waiting or running. It must be at least MaxMessageSize. Zero means
+	// min(DefaultUnicastConfig.HandlerQueueBytesPerPeer, HandlerQueueBytes).
+	HandlerQueueBytesPerPeer int `yaml:"handlerQueueBytesPerPeer"`
 	// CloseTimeout is how long Host.Close waits for running callbacks after
 	// cancelling their context.
 	CloseTimeout time.Duration `yaml:"closeTimeout"`
@@ -54,9 +68,11 @@ var DefaultUnicastConfig = UnicastConfig{
 	MaxConcurrentReads:        256,
 	MaxConcurrentReadsPerPeer: 16,
 	HandlerWorkers:            16,
+	HandlerRunningPerPeer:     4,
 	HandlerQueueSize:          1024,
 	HandlerQueuePerPeer:       128,
 	HandlerQueueBytes:         256 << 20,
+	HandlerQueueBytesPerPeer:  32 << 20,
 	CloseTimeout:              5 * time.Second,
 }
 
@@ -98,6 +114,12 @@ func (c UnicastConfig) withDefaults() UnicastConfig {
 	if c.CloseTimeout == 0 {
 		c.CloseTimeout = d.CloseTimeout
 	}
+	if c.HandlerRunningPerPeer == 0 {
+		c.HandlerRunningPerPeer = max(1, min(d.HandlerRunningPerPeer, c.HandlerWorkers/2))
+	}
+	if c.HandlerQueueBytesPerPeer == 0 {
+		c.HandlerQueueBytesPerPeer = min(d.HandlerQueueBytesPerPeer, c.HandlerQueueBytes)
+	}
 	return c
 }
 
@@ -106,13 +128,19 @@ func (c UnicastConfig) validate(maxMessageSize int) error {
 	case c.ReadTimeout < 0, c.WriteTimeout < 0, c.CloseTimeout < 0:
 		return errors.New("unicast timeouts must not be negative")
 	case c.MaxConcurrentReads < 0, c.MaxConcurrentReadsPerPeer < 0,
-		c.HandlerWorkers < 0, c.HandlerQueueSize < 0, c.HandlerQueuePerPeer < 0, c.HandlerQueueBytes < 0:
+		c.HandlerWorkers < 0, c.HandlerRunningPerPeer < 0, c.HandlerQueueSize < 0, c.HandlerQueuePerPeer < 0,
+		c.HandlerQueueBytes < 0, c.HandlerQueueBytesPerPeer < 0:
 		return errors.New("unicast limits must not be negative")
 	case c.MaxConcurrentReadsPerPeer > c.MaxConcurrentReads:
 		return errors.New("unicast per-peer read limit exceeds the total read limit")
 	case c.HandlerQueuePerPeer > c.HandlerWorkers+c.HandlerQueueSize:
 		return errors.New("unicast per-peer handler limit exceeds the handler capacity")
-	case c.HandlerQueueBytes < maxMessageSize:
+	case c.HandlerRunningPerPeer > c.HandlerWorkers,
+		c.HandlerWorkers > 1 && c.HandlerRunningPerPeer >= c.HandlerWorkers:
+		return errors.New("unicast per-peer running limit must leave a worker for other peers")
+	case c.HandlerQueueBytesPerPeer > c.HandlerQueueBytes:
+		return errors.New("unicast per-peer handler byte budget exceeds the total byte budget")
+	case c.HandlerQueueBytes < maxMessageSize, c.HandlerQueueBytesPerPeer < maxMessageSize:
 		return errors.New("unicast handler byte budget is smaller than the max message size")
 	}
 	return nil
@@ -231,9 +259,61 @@ func (h *Host) acquireUnicastSlot(p peer.ID) (func(), bool) {
 	}, true
 }
 
+// UnicastPhase identifies the step of Unicast that failed.
+type UnicastPhase string
+
+// Unicast phases, in the order they run.
+const (
+	UnicastPhaseConnect   UnicastPhase = "connect"
+	UnicastPhaseOpen      UnicastPhase = "open stream"
+	UnicastPhaseNegotiate UnicastPhase = "negotiate protocol"
+	UnicastPhaseWrite     UnicastPhase = "write"
+	UnicastPhaseClose     UnicastPhase = "close stream"
+)
+
+// NegotiationFailure classifies an answer from the remote peer during
+// protocol negotiation that shows it does not follow the protocol.
+type NegotiationFailure string
+
+// Negotiation failures. They are only reported when the remote peer sent
+// complete data; I/O errors such as resets, EOF and timeouts are not.
+const (
+	// NegotiationNotSupported: the peer answered "na" for the protocol.
+	NegotiationNotSupported NegotiationFailure = "protocol not supported"
+	// NegotiationUnexpectedProtocol: the peer confirmed a different protocol.
+	NegotiationUnexpectedProtocol NegotiationFailure = "unexpected protocol"
+	// NegotiationBadHeader: the peer sent a different multistream header.
+	NegotiationBadHeader NegotiationFailure = "unexpected multistream header"
+	// NegotiationMalformed: a negotiation message was too long, had an
+	// invalid length prefix or lacked the trailing newline.
+	NegotiationMalformed NegotiationFailure = "malformed message"
+)
+
+// UnicastError is returned by Unicast. Phase tells which step failed;
+// Negotiation is set only when the remote peer answered the protocol
+// negotiation with a failure, as opposed to an I/O error.
+type UnicastError struct {
+	Phase       UnicastPhase
+	Negotiation NegotiationFailure
+	// PeerFault reports that the failure was a negotiation answer received on
+	// a direct, authenticated connection to the target peer. Only such
+	// failures count towards blocking the peer.
+	PeerFault bool
+	Err       error
+}
+
+func (e *UnicastError) Error() string {
+	if e.Negotiation != "" {
+		return fmt.Sprintf("unicast %s: %s: %v", e.Phase, e.Negotiation, e.Err)
+	}
+	return fmt.Sprintf("unicast %s: %v", e.Phase, e.Err)
+}
+
+func (e *UnicastError) Unwrap() error { return e.Err }
+
 // unicast sends data on a new stream. The whole call is bounded by the earlier
 // of the caller's deadline and WriteTimeout, and cancelling ctx resets the
-// stream at any point.
+// stream at any point. Every error is a *UnicastError.
 func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic string, data []byte) error {
 	deadline := time.Now().Add(h.cfg.Unicast.WriteTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -241,37 +321,173 @@ func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic stri
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	fail := func(phase UnicastPhase, err error) error {
+		return &UnicastError{Phase: phase, Err: contextCause(ctx, err)}
+	}
+	// Dial errors are never attributed to the target: security negotiation
+	// runs before the remote identity is authenticated.
 	if err := h.host.Connect(ctx, target); err != nil {
-		return errors.Wrap(contextCause(ctx, err), "failed to connect the peer")
+		return fail(UnicastPhaseConnect, err)
 	}
-	stream, err := h.host.NewStream(ctx, target.ID, protocol.ID(topic))
+	// Open the stream on the existing connection only. A redial here would
+	// mix dial errors into the stream phase.
+	stream, err := h.host.Network().NewStream(network.WithNoDial(ctx, "unicast"), target.ID)
 	if err != nil {
-		return errors.Wrap(contextCause(ctx, err), "failed to build stream with the peer")
+		return fail(UnicastPhaseOpen, err)
 	}
-	// Reset the stream as soon as ctx ends, so that a blocked Write or Close
-	// returns without waiting for the stream deadline.
+	// Reset the stream as soon as ctx ends, so that a blocked negotiation,
+	// Write or Close returns without waiting for the stream deadline.
 	stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
-	// The deadline also covers the read of the lazy protocol handshake in Close.
-	if err = stream.SetDeadline(deadline); err != nil {
+	abort := func(phase UnicastPhase, err error) error {
 		stop()
 		_ = stream.Reset()
-		return errors.Wrap(err, "failed to set stream deadline")
+		return fail(phase, err)
+	}
+	if err = stream.SetDeadline(deadline); err != nil {
+		return abort(UnicastPhaseOpen, err)
+	}
+	if err = stream.SetProtocol(protocol.ID(topic)); err != nil {
+		return abort(UnicastPhaseOpen, err)
+	}
+	// Negotiate eagerly so that the result is known before the message is
+	// reported as sent, whatever the peerstore has cached for the peer.
+	if failure, err := negotiateUnicastProtocol(stream, protocol.ID(topic)); err != nil {
+		uerr := abort(UnicastPhaseNegotiate, err).(*UnicastError)
+		if failure != "" && ctx.Err() == nil {
+			uerr.Negotiation = failure
+			uerr.PeerFault = h.authenticatedDirect(stream.Conn(), target.ID)
+		}
+		return uerr
 	}
 	if _, err = stream.Write(data); err != nil {
-		stop()
-		_ = stream.Reset()
-		return errors.Wrap(contextCause(ctx, err), "failed to write stream")
+		return abort(UnicastPhaseWrite, err)
 	}
 	if err = stream.Close(); err != nil {
-		stop()
-		_ = stream.Reset()
-		return errors.Wrap(contextCause(ctx, err), "failed to close stream")
+		return abort(UnicastPhaseClose, err)
 	}
 	if !stop() {
 		// ctx ended while closing and the stream may have been reset.
-		return errors.Wrap(ctx.Err(), "unicast interrupted")
+		return fail(UnicastPhaseClose, errors.New("unicast interrupted"))
 	}
 	return nil
+}
+
+// plaintextSecurityID is the protocol ID of libp2p's insecure transport. It is
+// spelled out because the package that declares it moved between versions.
+const plaintextSecurityID = "/plaintext/2.0.0"
+
+// authenticatedDirect reports whether conn is a direct connection whose remote
+// identity was authenticated as target.
+func (h *Host) authenticatedDirect(conn network.Conn, target peer.ID) bool {
+	if !h.cfg.SecureIO || conn == nil || conn.RemotePeer() != target {
+		return false
+	}
+	if sec := conn.ConnState().Security; sec == "" || sec == plaintextSecurityID {
+		return false
+	}
+	if conn.Stat().Limited {
+		return false
+	}
+	if _, err := conn.RemoteMultiaddr().ValueForProtocol(multiaddr.P_CIRCUIT); err == nil {
+		return false
+	}
+	return true
+}
+
+// negotiateUnicastProtocol runs the multistream-select handshake as the
+// initiator and waits for the answer. On failure it returns a non-empty
+// NegotiationFailure only when the peer sent a complete answer that rejects
+// the protocol or is malformed; I/O errors leave it empty.
+func negotiateUnicastProtocol(rw io.ReadWriter, proto protocol.ID) (NegotiationFailure, error) {
+	var buf bytes.Buffer
+	writeDelimited(&buf, msmux.ProtocolID)
+	writeDelimited(&buf, string(proto))
+	if _, err := rw.Write(buf.Bytes()); err != nil {
+		return "", err
+	}
+	r := &negotiationReader{r: rw}
+	header, failure, err := r.readToken()
+	if err != nil {
+		return failure, err
+	}
+	if header != msmux.ProtocolID {
+		return NegotiationBadHeader, errors.Errorf("got header %q", header)
+	}
+	answer, failure, err := r.readToken()
+	if err != nil {
+		return failure, err
+	}
+	switch answer {
+	case string(proto):
+		return "", nil
+	case "na":
+		return NegotiationNotSupported, msmux.ErrNotSupported[protocol.ID]{Protos: []protocol.ID{proto}}
+	default:
+		return NegotiationUnexpectedProtocol, msmux.ErrUnrecognizedResponse[protocol.ID]{Actual: protocol.ID(answer), Expected: proto}
+	}
+}
+
+// maxNegotiationMessage matches the limit of go-multistream.
+const maxNegotiationMessage = 1024
+
+func writeDelimited(buf *bytes.Buffer, msg string) {
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(msg)+1))
+	buf.Write(lenBuf[:n])
+	buf.WriteString(msg)
+	buf.WriteByte('\n')
+}
+
+// negotiationReader reads length-prefixed negotiation messages byte by byte,
+// so that it never consumes data beyond the negotiation and can tell I/O
+// errors from malformed content.
+type negotiationReader struct {
+	r io.Reader
+}
+
+func (n *negotiationReader) ReadByte() (byte, error) {
+	var b [1]byte
+	if _, err := io.ReadFull(n.r, b[:]); err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+// readLength reads the uvarint length prefix of a negotiation message.
+func (n *negotiationReader) readLength() (uint64, NegotiationFailure, error) {
+	var x uint64
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		b, err := n.ReadByte()
+		if err != nil {
+			return 0, "", err
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				break
+			}
+			return x | uint64(b)<<(7*i), "", nil
+		}
+		x |= uint64(b&0x7f) << (7 * i)
+	}
+	return 0, NegotiationMalformed, errors.New("negotiation length prefix overflows")
+}
+
+func (n *negotiationReader) readToken() (string, NegotiationFailure, error) {
+	length, failure, err := n.readLength()
+	if err != nil {
+		return "", failure, err
+	}
+	if length > maxNegotiationMessage {
+		return "", NegotiationMalformed, msmux.ErrTooLarge
+	}
+	msg := make([]byte, length)
+	if _, err := io.ReadFull(n.r, msg); err != nil {
+		return "", "", err
+	}
+	if length == 0 || msg[length-1] != '\n' {
+		return "", NegotiationMalformed, errors.New("negotiation message without trailing newline")
+	}
+	return string(msg[:length-1]), "", nil
 }
 
 // contextCause attaches the context error when ctx has ended, because libp2p
@@ -283,46 +499,53 @@ func contextCause(ctx context.Context, err error) error {
 	return err
 }
 
-// countsTowardsBlock reports whether a send error is attributable to the
-// remote peer. Only failures of the protocol negotiation on an authenticated
-// connection count: the peer answered that it does not serve the protocol, or
-// answered with malformed negotiation data. Local cancellation, timeouts,
-// resets, dial failures and resource limits do not count.
+// countsTowardsBlock reports whether a send error counts towards blocking the
+// target: only a negotiation answer received on a direct, authenticated
+// connection to the target does. Dial, open, write and close errors, I/O
+// errors during negotiation, relayed connections and errors from anything
+// other than unicast never count, whatever their wrapped causes are.
 func (h *Host) countsTowardsBlock(err error) bool {
-	if err == nil || !h.cfg.SecureIO {
-		// Without secure IO the remote identity is not authenticated.
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var unrecognized msmux.ErrUnrecognizedResponse[protocol.ID]
-	return errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}) ||
-		errors.As(err, &unrecognized) ||
-		errors.Is(err, msmux.ErrTooLarge)
+	var uerr *UnicastError
+	return errors.As(err, &uerr) && uerr.PeerFault
 }
 
 type unicastJob struct {
-	peer peer.ID
 	size int
 	run  func(context.Context)
 }
 
-// unicastHandlerPool runs unicast callbacks on a fixed number of workers with a
-// bounded queue. Admission is limited by message count, per-peer count and
-// payload bytes; messages that do not fit are dropped and counted.
+// peerHandlerQueue holds the messages of one peer. It exists while the peer
+// has messages waiting or running.
+type peerHandlerQueue struct {
+	id      peer.ID
+	jobs    []unicastJob // waiting, oldest first
+	running int
+	pending int // waiting or running
+	bytes   int // payload of waiting or running messages
+	ready   bool
+}
+
+// unicastHandlerPool runs unicast callbacks on a fixed number of workers.
+// Messages wait in per-peer queues, and workers take them from the peers in
+// turn (round robin). A peer is only offered to workers while it has fewer
+// than HandlerRunningPerPeer callbacks running, so workers never wait on one
+// peer's quota and a peer with slow callbacks cannot hold every worker.
+// Admission is limited by total and per-peer message counts and payload
+// bytes; messages that do not fit are dropped and counted. Admission and
+// queueing happen under one lock, so close sees every admitted message.
 type unicastHandlerPool struct {
 	cfg    UnicastConfig
 	ctx    context.Context
 	cancel context.CancelFunc
-	jobs   chan unicastJob
 	wg     sync.WaitGroup
 
 	mu      sync.Mutex
+	cond    *sync.Cond
 	closed  bool
-	pending int // queued or running
+	pending int // waiting or running, all peers
 	bytes   int
-	byPeer  map[peer.ID]int
+	peers   map[peer.ID]*peerHandlerQueue
+	ready   []*peerHandlerQueue // peers with waiting messages and a free running slot
 
 	dropped atomic.Uint64
 }
@@ -333,10 +556,9 @@ func newUnicastHandlerPool(cfg UnicastConfig) *unicastHandlerPool {
 		cfg:    cfg,
 		ctx:    ctx,
 		cancel: cancel,
-		// Admission keeps pending <= workers+queue, so a send never blocks.
-		jobs:   make(chan unicastJob, cfg.HandlerWorkers+cfg.HandlerQueueSize),
-		byPeer: make(map[peer.ID]int),
+		peers:  make(map[peer.ID]*peerHandlerQueue),
 	}
+	p.cond = sync.NewCond(&p.mu)
 	p.wg.Add(cfg.HandlerWorkers)
 	for i := 0; i < cfg.HandlerWorkers; i++ {
 		go p.worker()
@@ -345,56 +567,86 @@ func newUnicastHandlerPool(cfg UnicastConfig) *unicastHandlerPool {
 }
 
 func (p *unicastHandlerPool) submit(from peer.ID, size int, run func(context.Context)) bool {
-	job := unicastJob{peer: from, size: size, run: run}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.peers[from]
 	if p.closed ||
 		p.pending >= p.cfg.HandlerWorkers+p.cfg.HandlerQueueSize ||
-		p.byPeer[from] >= p.cfg.HandlerQueuePerPeer ||
-		p.bytes+size > p.cfg.HandlerQueueBytes {
-		p.mu.Unlock()
+		p.bytes+size > p.cfg.HandlerQueueBytes ||
+		(q != nil && (q.pending >= p.cfg.HandlerQueuePerPeer || q.bytes+size > p.cfg.HandlerQueueBytesPerPeer)) {
 		p.dropped.Add(1)
 		return false
 	}
+	if q == nil {
+		q = &peerHandlerQueue{id: from}
+		p.peers[from] = q
+	}
+	q.jobs = append(q.jobs, unicastJob{size: size, run: run})
+	q.pending++
+	q.bytes += size
 	p.pending++
 	p.bytes += size
-	p.byPeer[from]++
-	p.mu.Unlock()
-	select {
-	case p.jobs <- job:
-		return true
-	default:
-		p.release(job)
-		p.dropped.Add(1)
-		return false
-	}
+	p.markReadyLocked(q)
+	return true
 }
 
-func (p *unicastHandlerPool) release(job unicastJob) {
-	p.mu.Lock()
+// markReadyLocked offers q to the workers if it has waiting messages and a
+// free running slot.
+func (p *unicastHandlerPool) markReadyLocked(q *peerHandlerQueue) {
+	if q.ready || len(q.jobs) == 0 || q.running >= p.cfg.HandlerRunningPerPeer {
+		return
+	}
+	q.ready = true
+	p.ready = append(p.ready, q)
+	p.cond.Signal()
+}
+
+// takeLocked removes the next message, taking peers in turn.
+func (p *unicastHandlerPool) takeLocked() (*peerHandlerQueue, unicastJob) {
+	q := p.ready[0]
+	p.ready[0] = nil
+	p.ready = p.ready[1:]
+	q.ready = false
+	job := q.jobs[0]
+	q.jobs[0] = unicastJob{}
+	q.jobs = q.jobs[1:]
+	q.running++
+	p.markReadyLocked(q)
+	return q, job
+}
+
+func (p *unicastHandlerPool) releaseLocked(q *peerHandlerQueue, job unicastJob) {
+	q.pending--
+	q.bytes -= job.size
 	p.pending--
 	p.bytes -= job.size
-	if n := p.byPeer[job.peer] - 1; n <= 0 {
-		delete(p.byPeer, job.peer)
-	} else {
-		p.byPeer[job.peer] = n
+	if q.pending == 0 {
+		delete(p.peers, q.id)
 	}
-	p.mu.Unlock()
 }
 
 func (p *unicastHandlerPool) worker() {
 	defer p.wg.Done()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for {
-		select {
-		case <-p.ctx.Done():
-			return
-		case job := <-p.jobs:
-			p.runJob(job)
+		for len(p.ready) == 0 && !p.closed {
+			p.cond.Wait()
 		}
+		if p.closed {
+			return
+		}
+		q, job := p.takeLocked()
+		p.mu.Unlock()
+		p.runJob(job)
+		p.mu.Lock()
+		q.running--
+		p.releaseLocked(q, job)
+		p.markReadyLocked(q)
 	}
 }
 
 func (p *unicastHandlerPool) runJob(job unicastJob) {
-	defer p.release(job)
 	if p.ctx.Err() != nil {
 		p.dropped.Add(1)
 		return
@@ -407,8 +659,9 @@ func (p *unicastHandlerPool) runJob(job unicastJob) {
 	job.run(p.ctx)
 }
 
-// close stops admission, cancels the callback context and waits up to
-// CloseTimeout for running callbacks. Queued messages are dropped.
+// close stops admission, drops waiting messages, cancels the callback
+// context and waits up to CloseTimeout for running callbacks. A callback that
+// ignores its context keeps running after close returns.
 func (p *unicastHandlerPool) close() {
 	p.mu.Lock()
 	if p.closed {
@@ -416,6 +669,16 @@ func (p *unicastHandlerPool) close() {
 		return
 	}
 	p.closed = true
+	for _, q := range p.peers {
+		for _, job := range q.jobs {
+			p.releaseLocked(q, job)
+			p.dropped.Add(1)
+		}
+		q.jobs = nil
+		q.ready = false
+	}
+	p.ready = nil
+	p.cond.Broadcast()
 	p.mu.Unlock()
 	p.cancel()
 	done := make(chan struct{})
@@ -429,15 +692,5 @@ func (p *unicastHandlerPool) close() {
 	case <-done:
 	case <-timer.C:
 		Logger().Warn("Unicast callbacks did not return before close timeout.")
-	}
-	// Workers have stopped taking jobs; account for what is left in the queue.
-	for {
-		select {
-		case job := <-p.jobs:
-			p.release(job)
-			p.dropped.Add(1)
-		default:
-			return
-		}
 	}
 }

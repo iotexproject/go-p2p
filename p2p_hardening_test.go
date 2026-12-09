@@ -92,7 +92,7 @@ func waitUnicastHandlersIdle(t *testing.T, h *Host) {
 	require.Eventually(t, func() bool {
 		h.unicastHandlers.mu.Lock()
 		defer h.unicastHandlers.mu.Unlock()
-		return h.unicastHandlers.pending == 0 && h.unicastHandlers.bytes == 0 && len(h.unicastHandlers.byPeer) == 0
+		return h.unicastHandlers.pending == 0 && h.unicastHandlers.bytes == 0 && len(h.unicastHandlers.peers) == 0
 	}, 2*time.Second, time.Millisecond)
 }
 

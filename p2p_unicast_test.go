@@ -3,16 +3,20 @@ package p2p
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/multiformats/go-multiaddr"
 	msmux "github.com/multiformats/go-multistream"
 	"github.com/stretchr/testify/require"
 )
@@ -88,12 +92,13 @@ func TestUnicastBusyReceiverCallbacksDoNotFailSender(t *testing.T) {
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	workers := b.cfg.Unicast.HandlerWorkers
+	// Fill every running slot this peer may hold.
+	workers := b.cfg.Unicast.HandlerRunningPerPeer
 	for i := 0; i < workers; i++ {
 		require.NoError(t, a.Unicast(ctx, b.Info(), "busy", []byte("valid")))
 	}
 	require.Eventually(t, func() bool { return calls.Load() == int32(workers) }, 2*time.Second, time.Millisecond)
-	// Every worker is busy; further messages are read and queued.
+	// The peer's callbacks are all busy; further messages are read and queued.
 	for i := 0; i < 2*DefaultConfig.BlacklistTolerance; i++ {
 		require.NoError(t, a.Unicast(ctx, b.Info(), "busy", make([]byte, 1<<20)))
 	}
@@ -518,6 +523,10 @@ func TestUnicastConfigValidation(t *testing.T) {
 		{"per-peer handler above capacity", WithUnicastConfig(UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 1, HandlerQueuePerPeer: 3})},
 		{"byte budget below message size", WithUnicastConfig(UnicastConfig{HandlerQueueBytes: 1024})},
 		{"negative block list size", WithPeerBlockListSize(-1)},
+		{"per-peer running above workers", WithUnicastConfig(UnicastConfig{HandlerWorkers: 2, HandlerRunningPerPeer: 3})},
+		{"per-peer running holds every worker", WithUnicastConfig(UnicastConfig{HandlerWorkers: 4, HandlerRunningPerPeer: 4})},
+		{"per-peer bytes above total", WithUnicastConfig(UnicastConfig{HandlerQueueBytes: 64 << 20, HandlerQueueBytesPerPeer: 65 << 20})},
+		{"per-peer bytes below message size", WithUnicastConfig(UnicastConfig{HandlerQueueBytesPerPeer: 1 << 20})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewHost(ctx, Port(0), MasterKey(t.Name()), SecureIO(), tc.opt)
@@ -528,6 +537,7 @@ func TestUnicastConfigValidation(t *testing.T) {
 	h := newUnicastTestHost(t, "defaults", SecureIO(), WithUnicastConfig(UnicastConfig{HandlerWorkers: 2}), WithPeerBlockListSize(16))
 	want := DefaultUnicastConfig
 	want.HandlerWorkers = 2
+	want.HandlerRunningPerPeer = 1 // leaves a worker for other peers
 	require.Equal(t, want, h.cfg.Unicast)
 	require.Equal(t, 16, h.peerManager.maxBlacklistEntries)
 }
@@ -535,22 +545,326 @@ func TestUnicastConfigValidation(t *testing.T) {
 func TestCountsTowardsBlockClassification(t *testing.T) {
 	h, _ := newHardeningHost(t)
 	h.cfg.SecureIO = true
+	notSupported := msmux.ErrNotSupported[protocol.ID]{Protos: []protocol.ID{"x"}}
 	for _, tc := range []struct {
+		name string
 		err  error
 		want bool
 	}{
-		{context.Canceled, false},
-		{context.DeadlineExceeded, false},
-		{network.ErrReset, false},
-		{errors.New("dial backoff"), false},
-		{fmt.Errorf("failed to negotiate protocol: %w", context.DeadlineExceeded), false},
-		{fmt.Errorf("failed to negotiate protocol: %w", msmux.ErrNotSupported[protocol.ID]{Protos: []protocol.ID{"x"}}), true},
-		{fmt.Errorf("failed to negotiate protocol: %w", msmux.ErrUnrecognizedResponse[protocol.ID]{Actual: "y", Expected: "x"}), true},
-		{fmt.Errorf("failed to negotiate protocol: %w", msmux.ErrTooLarge), true},
+		{"cancelled", context.Canceled, false},
+		{"reset", network.ErrReset, false},
+		// Raw dependency errors never count, whatever they wrap.
+		{"raw not supported", notSupported, false},
+		{"raw too large", fmt.Errorf("x: %w", msmux.ErrTooLarge), false},
+		{"connect wrapping not supported", &UnicastError{Phase: UnicastPhaseConnect, Err: notSupported}, false},
+		{"open wrapping not supported", &UnicastError{Phase: UnicastPhaseOpen, Err: notSupported}, false},
+		{"negotiation without peer fault", &UnicastError{Phase: UnicastPhaseNegotiate, Negotiation: NegotiationNotSupported, Err: notSupported}, false},
+		{"peer fault", &UnicastError{Phase: UnicastPhaseNegotiate, Negotiation: NegotiationNotSupported, PeerFault: true, Err: notSupported}, true},
+		{"wrapped peer fault", fmt.Errorf("send: %w", &UnicastError{PeerFault: true, Err: notSupported}), true},
 	} {
-		require.Equal(t, tc.want, h.countsTowardsBlock(tc.err), tc.err.Error())
+		require.Equal(t, tc.want, h.countsTowardsBlock(tc.err), tc.name)
 	}
-	// Without secure IO the remote identity is not authenticated.
+}
+
+type dialFailureHost struct {
+	core.Host
+	err error
+}
+
+func (h dialFailureHost) Connect(context.Context, peer.AddrInfo) error { return h.err }
+
+// A dial error that wraps a multistream failure from security negotiation is
+// not counted: the remote identity is not authenticated at that point.
+func TestUnicastDialErrorNeverCounts(t *testing.T) {
+	t.Run("dependency error chain", func(t *testing.T) {
+		h, _ := newHardeningHost(t)
+		h.cfg.SecureIO = true
+		dialErr := &swarm.DialError{Peer: "target"}
+		dialErr.DialErrors = append(dialErr.DialErrors, swarm.TransportError{
+			Cause: fmt.Errorf("failed to negotiate security protocol: %w", msmux.ErrNotSupported[protocol.ID]{Protos: []protocol.ID{"security"}}),
+		})
+		h.host = dialFailureHost{err: fmt.Errorf("failed to dial: %w", dialErr)}
+		for i := 0; i < 2*DefaultConfig.BlacklistTolerance; i++ {
+			err := h.Unicast(context.Background(), peer.AddrInfo{ID: "target"}, "topic", []byte("x"))
+			var uerr *UnicastError
+			require.ErrorAs(t, err, &uerr)
+			require.Equal(t, UnicastPhaseConnect, uerr.Phase)
+			require.ErrorIs(t, err, msmux.ErrNotSupported[protocol.ID]{})
+		}
+		require.False(t, hasBlockEntry(h, "target"))
+	})
+
+	t.Run("real dial", func(t *testing.T) {
+		// A listener that answers "na" to every security protocol.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					_, _, _ = msmux.NewMultistreamMuxer[protocol.ID]().Negotiate(c)
+				}()
+			}
+		}()
+		a := newUnicastTestHost(t, "a", SecureIO())
+		_, pub, err := generateKeyPair(t.Name() + "target")
+		require.NoError(t, err)
+		target, err := peer.IDFromPublicKey(pub)
+		require.NoError(t, err)
+		addr, err := multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/127.0.0.1/tcp/%d", l.Addr().(*net.TCPAddr).Port))
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = a.Unicast(ctx, peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{addr}}, "topic", []byte("x"))
+		var uerr *UnicastError
+		require.ErrorAs(t, err, &uerr)
+		require.Equal(t, UnicastPhaseConnect, uerr.Phase)
+		require.ErrorIs(t, err, msmux.ErrNotSupported[protocol.ID]{}, "expected the dependency's security negotiation failure in the chain")
+		require.False(t, a.countsTowardsBlock(err))
+		for i := 0; i < 2*DefaultConfig.BlacklistTolerance; i++ {
+			require.Error(t, a.Unicast(ctx, peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{addr}}, "topic", []byte("x")))
+		}
+		require.False(t, hasBlockEntry(a, target))
+	})
+}
+
+type attributionConn struct {
+	network.Conn
+	remote  peer.ID
+	sec     protocol.ID
+	limited bool
+	addr    multiaddr.Multiaddr
+}
+
+func (c attributionConn) RemotePeer() peer.ID { return c.remote }
+func (c attributionConn) ConnState() network.ConnectionState {
+	return network.ConnectionState{Security: c.sec}
+}
+func (c attributionConn) Stat() network.ConnStats {
+	return network.ConnStats{Stats: network.Stats{Limited: c.limited}}
+}
+func (c attributionConn) RemoteMultiaddr() multiaddr.Multiaddr { return c.addr }
+
+// Negotiation failures are only attributed on a direct connection that was
+// authenticated as the target.
+func TestUnicastNegotiationAttribution(t *testing.T) {
+	h, _ := newHardeningHost(t)
+	h.cfg.SecureIO = true
+	direct := multiaddr.StringCast("/ip4/1.2.3.4/tcp/1")
+	relayed := multiaddr.StringCast("/ip4/1.2.3.4/tcp/1/p2p/12D3KooWAXq16KNCz2r8qcoC7H2bNj86m9V3D6rSb9qWiPUcvqiB/p2p-circuit")
+	ok := attributionConn{remote: "target", sec: "/noise", addr: direct}
+	require.True(t, h.authenticatedDirect(ok, "target"))
+	for name, c := range map[string]attributionConn{
+		"other peer":  {remote: "other", sec: "/noise", addr: direct},
+		"no security": {remote: "target", addr: direct},
+		"plaintext":   {remote: "target", sec: "/plaintext/2.0.0", addr: direct},
+		"limited":     {remote: "target", sec: "/noise", addr: direct, limited: true},
+		"relayed":     {remote: "target", sec: "/noise", addr: relayed},
+	} {
+		require.False(t, h.authenticatedDirect(c, "target"), name)
+	}
+	require.False(t, h.authenticatedDirect(nil, "target"))
 	h.cfg.SecureIO = false
-	require.False(t, h.countsTowardsBlock(msmux.ErrNotSupported[protocol.ID]{}))
+	require.False(t, h.authenticatedDirect(ok, "target"))
+}
+
+type scriptedStream struct {
+	bytes.Buffer // written by the initiator
+	answer       io.Reader
+}
+
+func (s *scriptedStream) Read(p []byte) (int, error) { return s.answer.Read(p) }
+
+func delimited(msgs ...string) []byte {
+	var buf bytes.Buffer
+	for _, m := range msgs {
+		writeDelimited(&buf, m)
+	}
+	return buf.Bytes()
+}
+
+// Negotiation results carry an explicit failure type; I/O errors carry none.
+func TestNegotiateUnicastProtocol(t *testing.T) {
+	const proto = protocol.ID("/topic")
+	for _, tc := range []struct {
+		name    string
+		answer  io.Reader
+		failure NegotiationFailure
+		wantErr bool
+	}{
+		{"success", bytes.NewReader(delimited(msmux.ProtocolID, string(proto))), "", false},
+		{"not supported", bytes.NewReader(delimited(msmux.ProtocolID, "na")), NegotiationNotSupported, true},
+		{"unexpected protocol", bytes.NewReader(delimited(msmux.ProtocolID, "/other")), NegotiationUnexpectedProtocol, true},
+		{"bad header", bytes.NewReader(delimited("/multistream/0.0.1", string(proto))), NegotiationBadHeader, true},
+		{"too large", bytes.NewReader(append([]byte{0xd1, 0x0f}, make([]byte, 2001)...)), NegotiationMalformed, true},
+		{"no newline", bytes.NewReader([]byte{3, 'a', 'b', 'c'}), NegotiationMalformed, true},
+		{"empty message", bytes.NewReader([]byte{0}), NegotiationMalformed, true},
+		{"length overflow", bytes.NewReader(bytes.Repeat([]byte{0xff}, 11)), NegotiationMalformed, true},
+		{"eof", bytes.NewReader(nil), "", true},
+		{"truncated", bytes.NewReader([]byte{5, 'a'}), "", true},
+		{"truncated after header", bytes.NewReader(delimited(msmux.ProtocolID)), "", true},
+		{"reset", hardeningErrorReader{network.ErrReset}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &scriptedStream{answer: tc.answer}
+			failure, err := negotiateUnicastProtocol(s, proto)
+			require.Equal(t, tc.failure, failure)
+			require.Equal(t, tc.wantErr, err != nil, "%v", err)
+			if tc.name == "reset" {
+				require.ErrorIs(t, err, network.ErrReset)
+			}
+			// The request is a standard multistream proposal.
+			header, err := msmux.ReadNextToken[string](&s.Buffer)
+			require.NoError(t, err)
+			require.Equal(t, msmux.ProtocolID, header)
+			got, err := msmux.ReadNextToken[protocol.ID](&s.Buffer)
+			require.NoError(t, err)
+			require.Equal(t, proto, got)
+		})
+	}
+}
+
+// A protocol cached in the peerstore and later removed by the peer is still
+// detected: the send fails, counts, and does not clear earlier failures.
+func TestUnicastCachedProtocolRemovedCounts(t *testing.T) {
+	a := newUnicastTestHost(t, "a", SecureIO())
+	b := newUnicastTestHost(t, "b", SecureIO())
+	connectUnicastTestHosts(t, a, b)
+	const topic = "cached"
+	require.NoError(t, b.AddUnicastPubSub(topic, func(context.Context, peer.AddrInfo, []byte) error { return nil }))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, a.Unicast(ctx, b.Info(), topic, []byte("x")))
+	b.host.RemoveStreamHandler(topic)
+	require.NoError(t, a.host.Peerstore().AddProtocols(b.Info().ID, topic))
+	for i := 1; i <= DefaultConfig.BlacklistTolerance; i++ {
+		err := a.Unicast(ctx, b.Info(), topic, []byte("x"))
+		var uerr *UnicastError
+		require.ErrorAs(t, err, &uerr)
+		require.Equal(t, UnicastPhaseNegotiate, uerr.Phase)
+		require.Equal(t, NegotiationNotSupported, uerr.Negotiation)
+		require.True(t, uerr.PeerFault)
+		require.True(t, hasBlockEntry(a, b.Info().ID))
+	}
+	require.True(t, a.peerManager.Blocked(b.Info().ID))
+}
+
+// A peer whose callbacks do not return holds at most HandlerRunningPerPeer
+// workers; other peers' messages still run.
+func TestUnicastHandlerSlowPeerDoesNotBlockOthers(t *testing.T) {
+	cfg := (UnicastConfig{HandlerWorkers: 4, HandlerRunningPerPeer: 2, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults()
+	p := newUnicastHandlerPool(cfg)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release); p.close() })
+	var slowRunning atomic.Int32
+	for i := 0; i < 6; i++ {
+		require.True(t, p.submit("slow", 1, func(context.Context) { slowRunning.Add(1); <-release }))
+	}
+	require.Eventually(t, func() bool { return slowRunning.Load() == 2 }, time.Second, time.Millisecond)
+	for _, other := range []peer.ID{"other-1", "other-2", "other-3"} {
+		ran := make(chan struct{})
+		require.True(t, p.submit(other, 1, func(context.Context) { close(ran) }))
+		select {
+		case <-ran:
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not run while the slow peer held its workers", other)
+		}
+	}
+	require.EqualValues(t, 2, slowRunning.Load())
+}
+
+// Workers take peers in turn.
+func TestUnicastHandlerRoundRobin(t *testing.T) {
+	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 16, HandlerQueuePerPeer: 8}).withDefaults()
+	p := newUnicastHandlerPool(cfg)
+	t.Cleanup(p.close)
+	step := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	job := func(name string) func(context.Context) {
+		return func(context.Context) {
+			mu.Lock()
+			order = append(order, name)
+			mu.Unlock()
+			<-step
+		}
+	}
+	started := func() int { mu.Lock(); defer mu.Unlock(); return len(order) }
+	require.True(t, p.submit("a", 1, job("a1")))
+	require.Eventually(t, func() bool { return started() == 1 }, time.Second, time.Millisecond)
+	for _, name := range []string{"a2", "a3"} {
+		require.True(t, p.submit("a", 1, job(name)))
+	}
+	for _, name := range []string{"b1", "b2"} {
+		require.True(t, p.submit("b", 1, job(name)))
+	}
+	for i := 1; i < 5; i++ {
+		step <- struct{}{}
+		require.Eventually(t, func() bool { return started() == i+1 }, time.Second, time.Millisecond)
+	}
+	step <- struct{}{}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"a1", "b1", "a2", "b2", "a3"}, order)
+}
+
+// One peer sending large messages stops at its own byte budget; other peers
+// are still admitted.
+func TestUnicastHandlerPerPeerBytes(t *testing.T) {
+	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 8, HandlerQueuePerPeer: 8,
+		HandlerQueueBytes: 160, HandlerQueueBytesPerPeer: 64}).withDefaults()
+	require.NoError(t, cfg.validate(32))
+	p := newUnicastHandlerPool(cfg)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release); p.close() })
+	block := func(context.Context) { <-release }
+	require.True(t, p.submit("big", 32, block))
+	require.True(t, p.submit("big", 32, block))
+	require.False(t, p.submit("big", 32, block))
+	require.False(t, p.submit("big", 1, block))
+	for _, other := range []peer.ID{"other-1", "other-2"} {
+		require.True(t, p.submit(other, 32, block), other)
+	}
+	require.EqualValues(t, 2, p.dropped.Load())
+}
+
+// Close racing with submit leaves no message or budget behind.
+func TestUnicastHandlerConcurrentSubmitClose(t *testing.T) {
+	cfg := (UnicastConfig{HandlerWorkers: 1, HandlerQueueSize: 8, HandlerQueuePerPeer: 9, CloseTimeout: time.Second}).withDefaults()
+	for round := 0; round < 1000; round++ {
+		p := newUnicastHandlerPool(cfg)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var accepted, ran atomic.Int32
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if p.submit(peer.ID(fmt.Sprint("peer", i%3)), 1, func(context.Context) { ran.Add(1) }) {
+					accepted.Add(1)
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; p.close() }()
+		close(start)
+		wg.Wait()
+		p.mu.Lock()
+		pending, bytes, peers, ready := p.pending, p.bytes, len(p.peers), len(p.ready)
+		p.mu.Unlock()
+		require.Zero(t, pending, "round %d", round)
+		require.Zero(t, bytes, "round %d", round)
+		require.Zero(t, peers, "round %d", round)
+		require.Zero(t, ready, "round %d", round)
+		// Every message was either run or counted as dropped.
+		require.EqualValues(t, 16, int(ran.Load())+int(p.dropped.Load()), "round %d", round)
+		require.LessOrEqual(t, ran.Load(), accepted.Load())
+	}
 }
