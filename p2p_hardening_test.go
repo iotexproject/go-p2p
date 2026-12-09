@@ -80,7 +80,21 @@ func newHardeningHost(t *testing.T) (*Host, *hardeningHost) {
 	h := &Host{host: raw, cfg: DefaultConfig, topics: make(map[string]bool),
 		unicastLimiter: cache, blacklist: bl,
 		peerManager: pm}
+	h.cfg.Unicast = h.cfg.Unicast.withDefaults(h.cfg.MaxMessageSize)
+	h.unicastHandlers = newUnicastHandlerPool(h.cfg.Unicast)
+	t.Cleanup(h.unicastHandlers.close)
 	return h, raw
+}
+
+// waitUnicastHandlersIdle waits until every accepted unicast message has been
+// handled, so tests can inspect callback effects after raw.handler returns.
+func waitUnicastHandlersIdle(t *testing.T, h *Host) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		h.unicastHandlers.mu.Lock()
+		defer h.unicastHandlers.mu.Unlock()
+		return h.unicastHandlers.pending == 0 && h.unicastHandlers.bytes == 0 && len(h.unicastHandlers.peers) == 0
+	}, 2*time.Second, time.Millisecond)
 }
 
 func (hardeningConn) RemoteMultiaddr() multiaddr.Multiaddr { return nil }
@@ -102,10 +116,11 @@ func TestUnicastBoundsAndCleanup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, raw := newHardeningHost(t)
 			h.cfg.MaxMessageSize = 32
-			called := false
+			var called atomic.Bool
+			var gotLen atomic.Int64
 			require.NoError(t, h.AddUnicastPubSub("test", func(_ context.Context, _ peer.AddrInfo, data []byte) error {
-				called = true
-				require.Len(t, data, tc.size)
+				gotLen.Store(int64(len(data)))
+				called.Store(true)
 				return tc.callbackErr
 			}))
 			reader := bytes.NewReader(make([]byte, tc.size))
@@ -116,10 +131,14 @@ func TestUnicastBoundsAndCleanup(t *testing.T) {
 			start := time.Now()
 			raw.handler(s)
 			requireUnicastSlotsEmpty(t, h)
-			require.Equal(t, tc.wantCallback, called)
+			waitUnicastHandlersIdle(t, h)
+			require.Equal(t, tc.wantCallback, called.Load())
+			if tc.wantCallback {
+				require.EqualValues(t, tc.size, gotLen.Load())
+			}
 			require.Equal(t, tc.wantReset, s.reset)
 			require.True(t, s.reset || s.closed)
-			require.WithinDuration(t, start.Add(defaultUnicastReadTimeout), s.deadline, time.Second)
+			require.WithinDuration(t, start.Add(h.cfg.Unicast.ReadTimeout), s.deadline, time.Second)
 			if tc.size > h.cfg.MaxMessageSize {
 				require.Equal(t, tc.size-h.cfg.MaxMessageSize-1, reader.Len())
 			}
@@ -149,12 +168,14 @@ func TestUnicastRateLimitPerPeer(t *testing.T) {
 		go func(s *hardeningStream) { defer wg.Done(); raw.handler(s) }(streams[i])
 	}
 	wg.Wait()
+	waitUnicastHandlersIdle(t, h)
 	require.EqualValues(t, 1, calls.Load())
 	for _, s := range streams {
 		require.True(t, s.closed || s.reset)
 	}
 	s := &hardeningStream{id: "another", remote: "other", reader: bytes.NewReader(nil)}
 	raw.handler(s)
+	waitUnicastHandlersIdle(t, h)
 	require.EqualValues(t, 2, calls.Load())
 }
 
@@ -172,15 +193,16 @@ func TestBlockPeerEnforcement(t *testing.T) {
 		require.False(t, g.InterceptSecured(direction, p, nil))
 		require.True(t, g.InterceptSecured(direction, "other", nil))
 	}
-	called := false
+	var called atomic.Bool
 	require.NoError(t, h.AddUnicastPubSub("test", func(context.Context, peer.AddrInfo, []byte) error {
-		called = true
+		called.Store(true)
 		return nil
 	}))
 	s := &hardeningStream{remote: p}
 	raw.handler(s)
 	require.True(t, s.reset)
-	require.False(t, called)
+	waitUnicastHandlersIdle(t, h)
+	require.False(t, called.Load())
 	h.peerManager.ClearBlockList()
 	require.True(t, g.InterceptPeerDial(p))
 	require.True(t, g.InterceptSecured(network.DirInbound, p, nil))
@@ -250,13 +272,11 @@ func (s *hardeningDeadlineStream) SetReadDeadline(d time.Time) error {
 }
 
 func TestUnicastReadTimeout(t *testing.T) {
-	previous := defaultUnicastReadTimeout
-	defaultUnicastReadTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { defaultUnicastReadTimeout = previous })
 	h, raw := newHardeningHost(t)
-	called := false
+	h.cfg.Unicast.ReadTimeout = 20 * time.Millisecond
+	var called atomic.Bool
 	require.NoError(t, h.AddUnicastPubSub("test", func(context.Context, peer.AddrInfo, []byte) error {
-		called = true
+		called.Store(true)
 		return nil
 	}))
 	reader, writer := net.Pipe()
@@ -277,7 +297,8 @@ func TestUnicastReadTimeout(t *testing.T) {
 		t.Fatal("unicast read did not time out")
 	}
 	require.True(t, s.reset)
-	require.False(t, called)
+	waitUnicastHandlersIdle(t, h)
+	require.False(t, called.Load())
 	requireUnicastSlotsEmpty(t, h)
 }
 
@@ -290,13 +311,11 @@ func TestUnicastOutboundWriteDeadline(t *testing.T) {
 		{name: "default timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			previous := defaultUnicastWriteTimeout
-			defaultUnicastWriteTimeout = 200 * time.Millisecond
-			t.Cleanup(func() { defaultUnicastWriteTimeout = previous })
 			setupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			newHost := func(key string) *Host {
-				h, err := NewHost(setupCtx, Port(0), MasterKey(key), SecureIO())
+				h, err := NewHost(setupCtx, Port(0), MasterKey(key), SecureIO(),
+					WithUnicastConfig(UnicastConfig{WriteTimeout: 200 * time.Millisecond}))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, h.Close()) })
 				return h
@@ -383,37 +402,51 @@ func TestTryBlockPeerSyncsPubSubBlacklistAndClearBlocklist(t *testing.T) {
 }
 
 func TestUnicastConcurrentStreamCap(t *testing.T) {
-	require.Equal(t, 256, maxConcurrentUnicastStreams)
-	require.Equal(t, 4, maxConcurrentUnicastStreamsPerPeer)
 	h, raw := newHardeningHost(t)
+	h.cfg.Unicast.MaxConcurrentReads = 8
+	h.cfg.Unicast.MaxConcurrentReadsPerPeer = 2
 	var callbacks atomic.Int32
-	callbackDone := make(chan struct{})
-	var wg sync.WaitGroup
-	t.Cleanup(func() { close(callbackDone); wg.Wait(); requireUnicastSlotsEmpty(t, h) })
-	// Keep callbacks running to verify that their slots remain occupied.
 	require.NoError(t, h.AddUnicastPubSub("test", func(context.Context, peer.AddrInfo, []byte) error {
 		callbacks.Add(1)
-		<-callbackDone
 		return nil
 	}))
-	for i := 0; i < maxConcurrentUnicastStreams; i++ {
-		p := peer.ID(fmt.Sprintf("peer-%d", i/maxConcurrentUnicastStreamsPerPeer))
+	// Streams whose sender has not finished writing keep their read slots.
+	var wg sync.WaitGroup
+	writers := make([]*io.PipeWriter, 0, h.cfg.Unicast.MaxConcurrentReads)
+	t.Cleanup(func() {
+		for _, w := range writers {
+			_ = w.Close()
+		}
+		wg.Wait()
+		requireUnicastSlotsEmpty(t, h)
+	})
+	activeReads := func() int {
+		h.unicastMutex.Lock()
+		defer h.unicastMutex.Unlock()
+		return h.activeUnicast
+	}
+	for i := 0; i < h.cfg.Unicast.MaxConcurrentReads; i++ {
+		p := peer.ID(fmt.Sprintf("peer-%d", i/h.cfg.Unicast.MaxConcurrentReadsPerPeer))
+		r, w := io.Pipe()
+		writers = append(writers, w)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			raw.handler(&hardeningStream{reader: bytes.NewReader(nil), remote: p})
+			raw.handler(&hardeningStream{reader: r, remote: p})
 		}()
-		if i == maxConcurrentUnicastStreamsPerPeer-1 {
-			require.Eventually(t, func() bool { return callbacks.Load() == int32(i+1) }, time.Second, time.Millisecond)
+		if i == h.cfg.Unicast.MaxConcurrentReadsPerPeer-1 {
+			require.Eventually(t, func() bool { return activeReads() == i+1 }, time.Second, time.Millisecond)
 			s := &hardeningStream{reader: bytes.NewReader(nil), remote: "peer-0"}
 			raw.handler(s)
 			require.True(t, s.reset)
 		}
 	}
-	require.Eventually(t, func() bool { return callbacks.Load() == int32(maxConcurrentUnicastStreams) }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return activeReads() == h.cfg.Unicast.MaxConcurrentReads }, time.Second, time.Millisecond)
 	s := &hardeningStream{reader: bytes.NewReader(nil), remote: "other"}
 	raw.handler(s)
 	require.True(t, s.reset)
+	require.EqualValues(t, 2, h.UnicastStats().ReadRejected)
+	require.Zero(t, callbacks.Load())
 }
 
 func requireUnicastSlotsEmpty(t *testing.T, h *Host) {
@@ -487,7 +520,7 @@ func TestBlacklistCapacityAdmission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pm := newPeerManager(nil, nil, "test", withBlacklistTolerance(tc.tolerance), withBlacklistTimeout(time.Hour))
 			now := time.Now()
-			for i := 0; i < maxBlacklistEntries; i++ {
+			for i := 0; i < pm.maxBlacklistEntries; i++ {
 				pm.blacklist[peer.ID(fmt.Sprintf("peer-%05d", i))] = blockEntry{count: tc.tolerance, expiresAt: now.Add(time.Minute)}
 			}
 			if tc.below {
@@ -511,7 +544,7 @@ func TestBlacklistCapacityAdmission(t *testing.T) {
 			}
 			switch {
 			case tc.expired:
-				require.Len(t, pm.blacklist, maxBlacklistEntries-1)
+				require.Len(t, pm.blacklist, pm.maxBlacklistEntries-1)
 				require.NotContains(t, pm.blacklist, peer.ID("peer-00002"))
 				require.NotContains(t, pm.blacklist, peer.ID("peer-00003"))
 			case tc.below:
@@ -529,7 +562,7 @@ func TestBlacklistCapacityAdmission(t *testing.T) {
 					require.Equal(t, before[id], entry)
 				}
 			}
-			require.LessOrEqual(t, len(pm.blacklist), maxBlacklistEntries)
+			require.LessOrEqual(t, len(pm.blacklist), pm.maxBlacklistEntries)
 		})
 	}
 }
