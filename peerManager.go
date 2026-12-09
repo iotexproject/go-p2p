@@ -45,6 +45,14 @@ func withBlacklistTimeout(t time.Duration) peerManagerOpt {
 	}
 }
 
+func withMaxBlacklistEntries(n int) peerManagerOpt {
+	return func(pm *peerManager) {
+		if n > 0 {
+			pm.maxBlacklistEntries = n
+		}
+	}
+}
+
 func withAdvertiseInterval(t time.Duration) peerManagerOpt {
 	return func(pm *peerManager) {
 		pm.advertiseInterval = t
@@ -56,7 +64,7 @@ type blockEntry struct {
 	expiresAt time.Time
 }
 
-const maxBlacklistEntries = 8192
+const defaultMaxBlacklistEntries = 8192
 
 type peerManager struct {
 	routing        *routing.RoutingDiscovery
@@ -70,9 +78,10 @@ type peerManager struct {
 	advertiseQueue chan string
 	findPeersQueue chan int
 
-	blacklistTolerance int
-	blacklistTimeout   time.Duration
-	advertiseInterval  time.Duration
+	blacklistTolerance  int
+	blacklistTimeout    time.Duration
+	advertiseInterval   time.Duration
+	maxBlacklistEntries int
 
 	once sync.Once
 }
@@ -86,6 +95,8 @@ func newPeerManager(host core.Host, routing *routing.RoutingDiscovery, ns string
 		bootstrap:         make(map[peer.ID]bool),
 		blacklist:         make(map[peer.ID]blockEntry),
 		advertiseInterval: 3 * time.Hour, // DHT provider record is republished every 3hrs by default
+
+		maxBlacklistEntries: defaultMaxBlacklistEntries,
 	}
 	for _, opt := range opts {
 		opt(pm)
@@ -216,7 +227,7 @@ func (pm *peerManager) DisconnectPeer(pr peer.ID) error {
 // admitBlacklistEntryLocked makes room for a new entry while preserving active blocks
 // when the incoming entry is below the threshold.
 func (pm *peerManager) admitBlacklistEntryLocked(now time.Time, active bool) bool {
-	if len(pm.blacklist) < maxBlacklistEntries {
+	if len(pm.blacklist) < pm.maxBlacklistEntries {
 		return true
 	}
 	for id, entry := range pm.blacklist {
@@ -224,7 +235,7 @@ func (pm *peerManager) admitBlacklistEntryLocked(now time.Time, active bool) boo
 			delete(pm.blacklist, id)
 		}
 	}
-	if len(pm.blacklist) < maxBlacklistEntries {
+	if len(pm.blacklist) < pm.maxBlacklistEntries {
 		return true
 	}
 	var oldestID peer.ID
@@ -247,7 +258,19 @@ func (pm *peerManager) admitBlacklistEntryLocked(now time.Time, active bool) boo
 	return found
 }
 
+func (pm *peerManager) isBootstrap(pr peer.ID) bool {
+	pm.mutex.RLock()
+	defer pm.mutex.RUnlock()
+	return pm.bootstrap[pr]
+}
+
+// TryBlockPeer records a failure attributable to the peer and blocks it once
+// the count reaches the tolerance. Bootstrap peers are never blocked this way;
+// an explicit BlockPeer still applies to them.
 func (pm *peerManager) TryBlockPeer(pr peer.ID) {
+	if pm.isBootstrap(pr) {
+		return
+	}
 	now := time.Now()
 	pm.blacklistMutex.Lock()
 	count := 1
@@ -273,6 +296,22 @@ func (pm *peerManager) TryBlockPeer(pr peer.ID) {
 	if count >= pm.blacklistTolerance && pm.host != nil {
 		_ = pm.host.Network().ClosePeer(pr)
 	}
+}
+
+// ClearFailures forgets the failures recorded for a peer that has not reached
+// the block threshold. An active block is kept.
+func (pm *peerManager) ClearFailures(pr peer.ID) {
+	pm.blacklistMutex.RLock()
+	entry, exist := pm.blacklist[pr]
+	pm.blacklistMutex.RUnlock()
+	if !exist || entry.count >= pm.blacklistTolerance {
+		return
+	}
+	pm.blacklistMutex.Lock()
+	if entry, exist := pm.blacklist[pr]; exist && entry.count < pm.blacklistTolerance {
+		delete(pm.blacklist, pr)
+	}
+	pm.blacklistMutex.Unlock()
 }
 
 func (pm *peerManager) BlockPeer(pr peer.ID) {
