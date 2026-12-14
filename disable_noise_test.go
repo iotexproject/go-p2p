@@ -194,10 +194,23 @@ func TestDisableNoiseRejectsNoiseAndAcceptsTLS(t *testing.T) {
 
 	t.Run("RejectsNoiseOnlyPeers", func(t *testing.T) {
 		nh := newPlainLibp2pHost(t, libp2p.Security(noise.ID, noise.New))
-		dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
-		defer dialCancel()
-		require.Error(t, nh.Connect(dialCtx, hTLS.Info()))
-		require.Error(t, hTLS.Connect(dialCtx, peer.AddrInfo{ID: nh.ID(), Addrs: nh.Addrs()}))
+		noiseInfo := peer.AddrInfo{ID: nh.ID(), Addrs: nh.Addrs()}
+		for _, tc := range []struct {
+			name string
+			dial func(context.Context) error
+		}{
+			{name: "NoiseDialsTLSOnly", dial: func(c context.Context) error { return nh.Connect(c, hTLS.Info()) }},
+			{name: "TLSOnlyDialsNoise", dial: func(c context.Context) error { return hTLS.Connect(c, noiseInfo) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer dialCancel()
+				err := tc.dial(dialCtx)
+				require.Error(t, err)
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				require.NotErrorIs(t, err, context.Canceled)
+			})
+		}
 	})
 
 	t.Run("MultistreamRefusesNoise", func(t *testing.T) {
