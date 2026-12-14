@@ -34,6 +34,8 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	yamux "github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	connmgr "github.com/libp2p/go-libp2p/p2p/net/connmgr"
+	noise "github.com/libp2p/go-libp2p/p2p/security/noise"
+	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 )
 
@@ -81,13 +83,10 @@ type (
 		Unicast           UnicastConfig `yaml:"unicast"`
 		// DisableNoise stops offering the /noise security protocol (classical
 		// X25519 only), so peers cannot downgrade to it. Requires SecureIO.
-		// With the default security stack this leaves /tls/1.0.0, which
-		// negotiates the X25519MLKEM768 hybrid key exchange between Go 1.26
-		// nodes.
+		// Leaving only /tls/1.0.0 preserves Go 1.24+'s default X25519MLKEM768
+		// hybrid key exchange between upgraded peers without allowing fallback
+		// to /noise.
 		DisableNoise bool `yaml:"disableNoise"`
-		// PQTLS enables the /iotex-pqtls/1.0.0 post-quantum security transport
-		// when non-nil. Requires SecureIO. See PQTLSOptions.
-		PQTLS *PQTLSOptions `yaml:"pqTLS"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -310,19 +309,6 @@ func DisableNoise() Option {
 	}
 }
 
-// WithPQTLS enables secured I/O with the /iotex-pqtls/1.0.0 post-quantum
-// security transport. See PQTLSOptions.
-func WithPQTLS(opts PQTLSOptions) Option {
-	return func(cfg *Config) error {
-		if err := validatePQTLSOptions(&opts); err != nil {
-			return err
-		}
-		cfg.SecureIO = true
-		cfg.PQTLS = clonePQTLSOptions(&opts)
-		return nil
-	}
-}
-
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
 	host                core.Host
@@ -344,7 +330,6 @@ type Host struct {
 	unicastReadRejected atomic.Uint64
 	unicastHandlers     *unicastHandlerPool
 	peerManager         *peerManager
-	pqPeers             *pqPeerRegistry
 }
 
 func p2pMessageInspector(h *Host) func(peerID peer.ID, msg *pubsub.RPC) error {
@@ -374,9 +359,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if cfg.PeerBlockListSize < 0 {
 		return nil, errors.New("peer block list size must not be negative")
 	}
-	cfg.PQTLS = clonePQTLSOptions(cfg.PQTLS)
-	pqPeers := newPQPeerRegistry()
-	securityOpts, securityIDs, err := securityOptions(&cfg, pqPeers)
+	securityOpts, securityIDs, err := securityOptions(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +524,6 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		peersLimiters:  limiters,
 		unicastLimiter: unicastLimiters,
 		peerManager:    pm,
-		pqPeers:        pqPeers,
 	}
 	myHost.pubsub, err = newPubSub(ctx, host,
 		pubsub.WithBlacklist(blacklist),
@@ -777,17 +759,25 @@ func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 	return h.peerManager.ConnectedPeers()
 }
 
-// PeerPQIdentity returns the security state of a peer currently connected over
-// /iotex-pqtls/1.0.0. It returns false for peers connected over any other
-// security protocol (e.g. classical fallback) or not connected at all.
-func (h *Host) PeerPQIdentity(peerID peer.ID) (PQPeerInfo, bool) {
-	if h == nil || h.pqPeers == nil || peerID == "" {
-		return PQPeerInfo{}, false
+// securityOptions returns the libp2p security options for cfg, together with
+// the offered security protocol IDs in preference order.
+func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {
+	if !cfg.SecureIO {
+		if cfg.DisableNoise {
+			return nil, nil, errors.New("DisableNoise requires SecureIO to be enabled")
+		}
+		// Unchanged from previous releases: DefaultSecurity followed by
+		// NoSecurity. Note that go-libp2p rejects this combination ("cannot use
+		// security transports with an insecure libp2p configuration"); fixing
+		// insecure mode is out of scope here.
+		return []libp2p.Option{libp2p.DefaultSecurity, libp2p.NoSecurity}, nil, nil
 	}
-	if h.host != nil && h.host.Network().Connectedness(peerID) != network.Connected {
-		return PQPeerInfo{}, false
+	if cfg.DisableNoise {
+		return []libp2p.Option{libp2p.Security(libp2ptls.ID, libp2ptls.New)},
+			[]protocol.ID{libp2ptls.ID}, nil
 	}
-	return h.pqPeers.get(peerID)
+	return []libp2p.Option{libp2p.DefaultSecurity},
+		[]protocol.ID{libp2ptls.ID, noise.ID}, nil
 }
 
 // Close closes the host
