@@ -462,7 +462,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	kad, err := dht.New(ctx, host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
+	kad, err := dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
 	if err != nil {
 		return nil, err
 	}
