@@ -7,9 +7,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/iotexproject/go-pkgs/cache/ttl"
 	core "github.com/libp2p/go-libp2p/core"
+	"github.com/libp2p/go-libp2p/core/connmgr"
+	"github.com/libp2p/go-libp2p/core/control"
 	"github.com/libp2p/go-libp2p/core/discovery"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/multiformats/go-multiaddr"
@@ -43,11 +45,26 @@ func withBlacklistTimeout(t time.Duration) peerManagerOpt {
 	}
 }
 
+func withMaxBlacklistEntries(n int) peerManagerOpt {
+	return func(pm *peerManager) {
+		if n > 0 {
+			pm.maxBlacklistEntries = n
+		}
+	}
+}
+
 func withAdvertiseInterval(t time.Duration) peerManagerOpt {
 	return func(pm *peerManager) {
 		pm.advertiseInterval = t
 	}
 }
+
+type blockEntry struct {
+	count     int
+	expiresAt time.Time
+}
+
+const defaultMaxBlacklistEntries = 8192
 
 type peerManager struct {
 	routing        *routing.RoutingDiscovery
@@ -56,13 +73,15 @@ type peerManager struct {
 	maxPeers       int // unlimited peers when maxPeers = 0
 	mutex          sync.RWMutex
 	bootstrap      map[core.PeerID]bool
-	blacklist      *ttl.Cache
+	blacklist      map[peer.ID]blockEntry
+	blacklistMutex sync.RWMutex
 	advertiseQueue chan string
 	findPeersQueue chan int
 
-	blacklistTolerance int
-	blacklistTimeout   time.Duration
-	advertiseInterval  time.Duration
+	blacklistTolerance  int
+	blacklistTimeout    time.Duration
+	advertiseInterval   time.Duration
+	maxBlacklistEntries int
 
 	once sync.Once
 }
@@ -74,17 +93,13 @@ func newPeerManager(host core.Host, routing *routing.RoutingDiscovery, ns string
 		routing:           routing,
 		ns:                ns,
 		bootstrap:         make(map[peer.ID]bool),
+		blacklist:         make(map[peer.ID]blockEntry),
 		advertiseInterval: 3 * time.Hour, // DHT provider record is republished every 3hrs by default
+
+		maxBlacklistEntries: defaultMaxBlacklistEntries,
 	}
 	for _, opt := range opts {
 		opt(pm)
-	}
-	if pm.blacklistTimeout > 0 {
-		bl, _ := ttl.NewCache(ttl.AutoExpireOption(pm.blacklistTimeout))
-		pm.blacklist = bl
-	} else {
-		bl, _ := ttl.NewCache()
-		pm.blacklist = bl
 	}
 	return pm
 }
@@ -186,7 +201,7 @@ func (pm *peerManager) findPeers(ctx context.Context, limit int) (bool, error) {
 	cnt := 0
 	for peer := range peerChan {
 		cnt++
-		if peer.ID == pm.host.ID() {
+		if peer.ID == pm.host.ID() || pm.blocked(peer.ID) {
 			continue
 		}
 		pm.host.Connect(ctx, peer)
@@ -209,37 +224,163 @@ func (pm *peerManager) DisconnectPeer(pr peer.ID) error {
 	return pm.host.Network().ClosePeer(pr)
 }
 
+// admitBlacklistEntryLocked makes room for a new entry while preserving active blocks
+// when the incoming entry is below the threshold.
+func (pm *peerManager) admitBlacklistEntryLocked(now time.Time, active bool) bool {
+	if len(pm.blacklist) < pm.maxBlacklistEntries {
+		return true
+	}
+	for id, entry := range pm.blacklist {
+		if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+			delete(pm.blacklist, id)
+		}
+	}
+	if len(pm.blacklist) < pm.maxBlacklistEntries {
+		return true
+	}
+	var oldestID peer.ID
+	var oldest blockEntry
+	found := false
+	for id, entry := range pm.blacklist {
+		below := entry.count < pm.blacklistTolerance
+		if !active && !below {
+			continue
+		}
+		oldestBelow := oldest.count < pm.blacklistTolerance
+		if !found || (below && !oldestBelow) || (below == oldestBelow &&
+			(entry.expiresAt.Before(oldest.expiresAt) || (entry.expiresAt.Equal(oldest.expiresAt) && id < oldestID))) {
+			oldestID, oldest, found = id, entry, true
+		}
+	}
+	if found {
+		delete(pm.blacklist, oldestID)
+	}
+	return found
+}
+
+func (pm *peerManager) isBootstrap(pr peer.ID) bool {
+	pm.mutex.RLock()
+	defer pm.mutex.RUnlock()
+	return pm.bootstrap[pr]
+}
+
+// TryBlockPeer records a failure attributable to the peer and blocks it once
+// the count reaches the tolerance. Bootstrap peers are never blocked this way;
+// an explicit BlockPeer still applies to them.
 func (pm *peerManager) TryBlockPeer(pr peer.ID) {
-	val, exist := pm.blacklist.Get(pr)
-	if !exist {
-		pm.blacklist.Set(pr, 1)
+	if pm.isBootstrap(pr) {
 		return
 	}
-	pm.blacklist.Set(pr, val.(int)+1)
-	if val.(int)+1 >= pm.blacklistTolerance {
-		pm.host.Network().ClosePeer(pr)
+	now := time.Now()
+	pm.blacklistMutex.Lock()
+	count := 1
+	if entry, exist := pm.blacklist[pr]; exist && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) {
+		if entry.count >= pm.blacklistTolerance {
+			pm.blacklistMutex.Unlock()
+			return
+		}
+		count = entry.count + 1
+	} else {
+		delete(pm.blacklist, pr)
+		if !pm.admitBlacklistEntryLocked(now, 1 >= pm.blacklistTolerance) {
+			pm.blacklistMutex.Unlock()
+			return
+		}
 	}
+	var exp time.Time
+	if pm.blacklistTimeout > 0 {
+		exp = now.Add(pm.blacklistTimeout)
+	}
+	pm.blacklist[pr] = blockEntry{count: count, expiresAt: exp}
+	pm.blacklistMutex.Unlock()
+	if count >= pm.blacklistTolerance && pm.host != nil {
+		_ = pm.host.Network().ClosePeer(pr)
+	}
+}
+
+// ClearFailures forgets the failures recorded for a peer that has not reached
+// the block threshold. An active block is kept.
+func (pm *peerManager) ClearFailures(pr peer.ID) {
+	pm.blacklistMutex.RLock()
+	entry, exist := pm.blacklist[pr]
+	pm.blacklistMutex.RUnlock()
+	if !exist || entry.count >= pm.blacklistTolerance {
+		return
+	}
+	pm.blacklistMutex.Lock()
+	if entry, exist := pm.blacklist[pr]; exist && entry.count < pm.blacklistTolerance {
+		delete(pm.blacklist, pr)
+	}
+	pm.blacklistMutex.Unlock()
 }
 
 func (pm *peerManager) BlockPeer(pr peer.ID) {
-	pm.blacklist.Set(pr, pm.blacklistTolerance)
-	pm.host.Network().ClosePeer(pr)
+	now := time.Now()
+	pm.blacklistMutex.Lock()
+	if _, exist := pm.blacklist[pr]; !exist {
+		pm.admitBlacklistEntryLocked(now, true)
+	}
+	var exp time.Time
+	if pm.blacklistTimeout > 0 {
+		exp = now.Add(pm.blacklistTimeout)
+	}
+	pm.blacklist[pr] = blockEntry{count: pm.blacklistTolerance, expiresAt: exp}
+	pm.blacklistMutex.Unlock()
+	if pm.host != nil {
+		_ = pm.host.Network().ClosePeer(pr)
+	}
 }
 
 func (pm *peerManager) ClearBlockList() {
-	pm.blacklist.Reset()
+	pm.blacklistMutex.Lock()
+	defer pm.blacklistMutex.Unlock()
+	clear(pm.blacklist)
 }
 
+// Blocked reports whether a peer has reached the block threshold without
+// extending its expiration timestamp.
 func (pm *peerManager) Blocked(pr peer.ID) bool {
 	return pm.blocked(pr)
 }
 
 func (pm *peerManager) blocked(pr peer.ID) bool {
-	val, exist := pm.blacklist.Get(pr)
+	now := time.Now()
+	pm.blacklistMutex.RLock()
+	entry, exist := pm.blacklist[pr]
+	pm.blacklistMutex.RUnlock()
 	if !exist {
 		return false
 	}
-	return val.(int) >= pm.blacklistTolerance
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		return false
+	}
+	return entry.count >= pm.blacklistTolerance
+}
+
+type peerConnectionGater struct {
+	pm *peerManager
+}
+
+var _ connmgr.ConnectionGater = (*peerConnectionGater)(nil)
+
+func (g *peerConnectionGater) InterceptPeerDial(p peer.ID) bool {
+	return !g.pm.Blocked(p)
+}
+
+func (g *peerConnectionGater) InterceptAddrDial(p peer.ID, _ multiaddr.Multiaddr) bool {
+	return !g.pm.Blocked(p)
+}
+
+func (g *peerConnectionGater) InterceptAccept(network.ConnMultiaddrs) bool {
+	return true
+}
+
+func (g *peerConnectionGater) InterceptSecured(_ network.Direction, p peer.ID, _ network.ConnMultiaddrs) bool {
+	return !g.pm.Blocked(p)
+}
+
+func (g *peerConnectionGater) InterceptUpgraded(conn network.Conn) (bool, control.DisconnectReason) {
+	return !g.pm.Blocked(conn.RemotePeer()), 0
 }
 
 func (pm *peerManager) ConnectedPeers() []peer.AddrInfo {
@@ -279,5 +420,14 @@ func (pm *peerManager) peerLimit() int {
 	if pm.maxPeers == 0 {
 		return 0 // unlimited peers
 	}
-	return pm.maxPeers*12/10 + pm.blacklist.Count()
+	pm.blacklistMutex.RLock()
+	now := time.Now()
+	blockedCount := 0
+	for _, entry := range pm.blacklist {
+		if entry.count >= pm.blacklistTolerance && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) {
+			blockedCount++
+		}
+	}
+	pm.blacklistMutex.RUnlock()
+	return pm.maxPeers*12/10 + blockedCount
 }

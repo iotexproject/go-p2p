@@ -5,10 +5,11 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math/rand"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru"
@@ -40,7 +41,9 @@ type (
 	// HandleBroadcast defines the callback function triggered when a broadcast message reaches a host
 	HandleBroadcast func(ctx context.Context, peerID peer.ID, data []byte) error
 
-	// HandleUnicast defines the callback function triggered when a unicast message reaches a host
+	// HandleUnicast defines the callback function triggered when a unicast message reaches a host.
+	// Callbacks run on a bounded worker pool (see UnicastConfig). The context is cancelled when
+	// the host closes, not when the callback returns, so it may be kept with queued work.
 	HandleUnicast func(context.Context, peer.AddrInfo, []byte) error
 
 	// Config enumerates the configs required by a host
@@ -72,6 +75,10 @@ type (
 		BlacklistTolerance       int             `yaml:"blacklistTolerance"`
 		MaxConn                  int             `yaml:"maxConn"`
 		MaxStreamPerPeer         int             `yaml:"maxStreamPerPeer"`
+		// PeerBlockListSize is the number of peers the connection-level block
+		// list tracks, including peers below the block threshold.
+		PeerBlockListSize int           `yaml:"peerBlockListSize"`
+		Unicast           UnicastConfig `yaml:"unicast"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -111,6 +118,10 @@ var (
 		MaxPeer:                  30,
 		MaxMessageSize:           12582912, // 12MB
 		BlacklistTolerance:       3,
+		PeerBlockListSize:        defaultMaxBlacklistEntries,
+		// Zero fields of Unicast take their defaults in NewHost; byte budgets
+		// are derived from MaxMessageSize there.
+		Unicast: UnicastConfig{},
 	}
 
 	// DefaultRatelimitConfig is the default rate limit config
@@ -274,22 +285,35 @@ func WithMaxConnAndStream(conn, stream uint32) Option {
 	}
 }
 
+// WithPeerBlockListSize sets the number of peers tracked by the connection-level block list.
+func WithPeerBlockListSize(size int) Option {
+	return func(cfg *Config) error {
+		cfg.PeerBlockListSize = size
+		return nil
+	}
+}
+
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
-	host           core.Host
-	cfg            Config
-	topics         map[string]bool
-	kad            *dht.IpfsDHT
-	kadKey         cid.Cid
-	pubsub         *pubsub.PubSub
-	pubs           map[string]*pubsub.Topic
-	blacklist      *LRUBlacklist
-	subs           map[string]*pubsub.Subscription
-	close          chan interface{}
-	ctx            context.Context
-	peersLimiters  *lru.Cache
-	unicastLimiter *lru.Cache
-	peerManager    *peerManager
+	host                core.Host
+	cfg                 Config
+	topics              map[string]bool
+	kad                 *dht.IpfsDHT
+	kadKey              cid.Cid
+	pubsub              *pubsub.PubSub
+	pubs                map[string]*pubsub.Topic
+	blacklist           *LRUBlacklist
+	subs                map[string]*pubsub.Subscription
+	close               chan interface{}
+	ctx                 context.Context
+	peersLimiters       *lru.Cache
+	unicastLimiter      *lru.Cache
+	unicastMutex        sync.Mutex
+	activeUnicast       int
+	activeUnicastByPeer map[peer.ID]int
+	unicastReadRejected atomic.Uint64
+	unicastHandlers     *unicastHandlerPool
+	peerManager         *peerManager
 }
 
 func p2pMessageInspector(h *Host) func(peerID peer.ID, msg *pubsub.RPC) error {
@@ -308,6 +332,16 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		if err := option(&cfg); err != nil {
 			return nil, err
 		}
+	}
+	cfg.Unicast = cfg.Unicast.withDefaults(cfg.MaxMessageSize)
+	if err := cfg.Unicast.validate(cfg.MaxMessageSize); err != nil {
+		return nil, err
+	}
+	if cfg.PeerBlockListSize == 0 {
+		cfg.PeerBlockListSize = defaultMaxBlacklistEntries
+	}
+	if cfg.PeerBlockListSize < 0 {
+		return nil, errors.New("peer block list size must not be negative")
 	}
 	ip, err := EnsureIPv4(cfg.HostName)
 	if err != nil {
@@ -345,7 +379,11 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	pm := newPeerManager(nil, nil, cfg.GroupID,
+		withMaxPeers(cfg.MaxPeer), withBlacklistTolerance(cfg.BlacklistTolerance), withBlacklistTimeout(cfg.BlackListTimeout),
+		withMaxBlacklistEntries(cfg.PeerBlockListSize))
 	opts := []libp2p.Option{
+		libp2p.ConnectionGater(&peerConnectionGater{pm: pm}),
 		libp2p.ListenAddrStrings(fmt.Sprintf("/ip4/%s/tcp/%d", ip, cfg.Port)),
 		libp2p.AddrsFactory(func(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 			if extMultiAddr != nil {
@@ -452,6 +490,9 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	blacklist.extra = pm.Blocked
+	pm.host = host
+	pm.routing = routing.NewRoutingDiscovery(kad)
 	myHost := Host{
 		host:           host,
 		cfg:            cfg,
@@ -465,8 +506,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		ctx:            ctx,
 		peersLimiters:  limiters,
 		unicastLimiter: unicastLimiters,
-		peerManager: newPeerManager(host, routing.NewRoutingDiscovery(kad), cfg.GroupID,
-			withMaxPeers(cfg.MaxPeer), withBlacklistTolerance(cfg.BlacklistTolerance), withBlacklistTimeout(cfg.BlackListTimeout)),
+		peerManager:    pm,
 	}
 	myHost.pubsub, err = newPubSub(ctx, host,
 		pubsub.WithBlacklist(blacklist),
@@ -475,6 +515,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	myHost.unicastHandlers = newUnicastHandlerPool(cfg.Unicast)
 	addrs := make([]string, 0)
 	for _, ma := range myHost.Addresses() {
 		addrs = append(addrs, ma.String())
@@ -507,30 +548,7 @@ func (h *Host) AddUnicastPubSub(topic string, callback HandleUnicast) error {
 		return nil
 	}
 	h.host.SetStreamHandler(protocol.ID(topic), func(stream core.Stream) {
-		src := stream.ID()
-		if !h.allowUnicast(src) {
-			Logger().Warn("Drop unicast stream due to high traffic volume.", zap.String("peer", src))
-			return
-		}
-		data, err := io.ReadAll(stream)
-		if err != nil {
-			Logger().Error("Error when subscribing a unicast message.", zap.Error(err))
-			return
-		}
-
-		conn := stream.Conn()
-		RemoteAddr := peer.AddrInfo{
-			ID:    conn.RemotePeer(),
-			Addrs: []multiaddr.Multiaddr{conn.RemoteMultiaddr()},
-		}
-
-		if err := stream.Close(); err != nil {
-			stream.Reset()
-		}
-
-		if err := callback(context.Background(), RemoteAddr, data); err != nil {
-			Logger().Error("Error when processing a unicast message.", zap.Error(err))
-		}
+		h.handleUnicastStream(stream, callback)
 	})
 	h.topics[topic] = true
 	return nil
@@ -636,34 +654,28 @@ func (h *Host) Broadcast(ctx context.Context, topic string, data []byte) error {
 	return pub.Publish(ctx, data)
 }
 
-// Unicast sends a message to a peer on the given address
+// Unicast sends a message to a peer on the given address. Only errors that
+// are attributable to the peer count towards blocking it; see
+// countsTowardsBlock. A successful send clears the peer's failure count.
 func (h *Host) Unicast(ctx context.Context, target core.PeerAddrInfo, topic string, data []byte) error {
 	if err := h.unicast(ctx, target, topic, data); err != nil {
-		Logger().Error("Error when sending a unicast message.", zap.Error(err))
-		h.peerManager.TryBlockPeer(target.ID)
+		counted := h.countsTowardsBlock(err)
+		Logger().Error("Error when sending a unicast message.", zap.Error(err), zap.Bool("countedTowardsBlock", counted))
+		if counted {
+			h.peerManager.TryBlockPeer(target.ID)
+		}
 		return err
 	}
+	h.peerManager.ClearFailures(target.ID)
 	return nil
-}
-
-func (h *Host) unicast(ctx context.Context, target core.PeerAddrInfo, topic string, data []byte) error {
-	if err := h.host.Connect(ctx, target); err != nil {
-		return errors.Wrap(err, "failed to connect the peer")
-	}
-	stream, err := h.host.NewStream(ctx, target.ID, protocol.ID(topic))
-	if err != nil {
-		return errors.Wrap(err, "failed to build stream with the peer")
-	}
-	if _, err = stream.Write(data); err != nil {
-		stream.Reset()
-		return errors.Wrap(err, "failed to write stream")
-	}
-	return stream.Close()
 }
 
 // ClearBlocklist clears the blocklist
 func (h *Host) ClearBlocklist() {
 	h.peerManager.ClearBlockList()
+	if h.blacklist != nil {
+		h.blacklist.Purge()
+	}
 }
 
 // BlockPeer add the peer into the blocklist
@@ -731,6 +743,9 @@ func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 
 // Close closes the host
 func (h *Host) Close() error {
+	if h.unicastHandlers != nil {
+		h.unicastHandlers.close()
+	}
 	for _, sub := range h.subs {
 		sub.Cancel()
 	}
@@ -748,6 +763,8 @@ func (h *Host) allowUnicast(src string) bool {
 	if !h.cfg.EnableRateLimit {
 		return true
 	}
+	h.unicastMutex.Lock()
+	defer h.unicastMutex.Unlock()
 	var limiter *rate.Limiter
 	if val, ok := h.unicastLimiter.Get(src); ok {
 		limiter, _ = val.(*rate.Limiter)
