@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -67,23 +68,39 @@ type addrConn struct {
 
 func (c addrConn) RemoteMultiaddr() multiaddr.Multiaddr { return c.addr }
 
-// addrStream is an inbound stream from a given remote address whose reads
-// and read deadline go to an in-memory pipe.
+// addrStream is an inbound stream from a given remote address. Reads go to
+// pipe when it is set (so the read deadline applies), else to reader; readErr
+// makes every read fail. deadlineSet records that the read was started, which
+// only happens once the stream holds a read slot.
 type addrStream struct {
 	hardeningStream
-	addr multiaddr.Multiaddr
-	pipe net.Conn
+	addr        multiaddr.Multiaddr
+	pipe        net.Conn
+	readErr     error
+	deadlineSet bool
 }
 
 func (s *addrStream) Conn() network.Conn {
 	return addrConn{hardeningConn: hardeningConn{remote: s.remote}, addr: s.addr}
 }
-func (s *addrStream) Read(p []byte) (int, error) { return s.pipe.Read(p) }
+func (s *addrStream) Read(p []byte) (int, error) {
+	switch {
+	case s.readErr != nil:
+		return 0, s.readErr
+	case s.pipe != nil:
+		return s.pipe.Read(p)
+	}
+	return s.reader.Read(p)
+}
 func (s *addrStream) SetReadDeadline(d time.Time) error {
+	s.deadlineSet = true
 	if s.deadlineErr != nil {
 		return s.deadlineErr
 	}
-	return s.pipe.SetReadDeadline(d)
+	if s.pipe != nil {
+		return s.pipe.SetReadDeadline(d)
+	}
+	return nil
 }
 
 // slotProbe opens streams through the stream handler that AddUnicastPubSub
@@ -225,8 +242,99 @@ func TestUnicastReadSlotsNoIPBucket(t *testing.T) {
 	require.EqualValues(t, 1, sp.h.UnicastStats().IPBuckets)
 }
 
-// Every way a read ends gives back exactly the slots it took, including under
-// concurrency, and stats and buckets return to zero.
+// readPath is one way an inbound read can end.
+type readPath int
+
+const (
+	pathOK          readPath = iota // complete message
+	pathEmpty                       // sender closes without data
+	pathOversized                   // more than MaxMessageSize
+	pathTimeout                     // sender stalls past ReadTimeout
+	pathDeadlineErr                 // setting the read deadline fails
+	pathReadErr                     // the read fails
+	pathCloseErr                    // complete message, closing the stream fails
+	pathPanic                       // complete message, the callback panics
+	numReadPaths
+)
+
+// newPathStream returns a stream that ends on path p, and for pathTimeout the
+// sender end of its pipe, which the caller closes once the handler returned.
+func newPathStream(p readPath, from peer.ID, addr string) (*addrStream, net.Conn) {
+	s := &addrStream{hardeningStream: hardeningStream{remote: from}, addr: testMultiaddr(addr)}
+	payload := []byte("hello")
+	switch p {
+	case pathEmpty:
+		payload = nil
+	case pathOversized:
+		payload = make([]byte, 64)
+	case pathPanic:
+		payload = []byte("panic")
+	case pathDeadlineErr:
+		s.deadlineErr = fmt.Errorf("deadline")
+	case pathReadErr:
+		s.readErr = fmt.Errorf("read")
+	case pathCloseErr:
+		s.closeErr = fmt.Errorf("close")
+	}
+	s.reader = bytes.NewReader(payload)
+	if p == pathTimeout {
+		r, w := net.Pipe()
+		s.pipe = r
+		return s, w
+	}
+	return s, nil
+}
+
+// requirePathOutcome checks the stream-side effects of a read that held a slot.
+func requirePathOutcome(t *testing.T, p readPath, s *addrStream) {
+	t.Helper()
+	require.True(t, s.deadlineSet, "path %d did not start reading", p)
+	switch p {
+	case pathOK, pathEmpty, pathPanic:
+		require.True(t, s.closed, "path %d", p)
+		require.False(t, s.reset, "path %d", p)
+	case pathCloseErr:
+		require.True(t, s.closed, "path %d", p)
+		require.True(t, s.reset, "path %d", p)
+	default: // oversized, timeout, deadline and read errors
+		require.True(t, s.reset, "path %d", p)
+		require.False(t, s.closed, "path %d", p)
+	}
+}
+
+// pathRecorder is a unicast callback that records what it was called with and
+// panics on the "panic" payload.
+type pathRecorder struct {
+	calls, panics atomic.Int32
+	mu            sync.Mutex
+	payloads      map[string]int
+}
+
+func (r *pathRecorder) callback(_ context.Context, _ peer.AddrInfo, data []byte) error {
+	r.calls.Add(1)
+	r.mu.Lock()
+	if r.payloads == nil {
+		r.payloads = make(map[string]int)
+	}
+	r.payloads[string(data)]++
+	r.mu.Unlock()
+	if string(data) == "panic" {
+		r.panics.Add(1)
+		panic("callback panic")
+	}
+	return nil
+}
+
+func (r *pathRecorder) count(payload string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.payloads[payload]
+}
+
+// Every way a read ends gives back exactly the slots it took. Each path is
+// first taken once on its own with its effects checked, then all of them run
+// concurrently with the limits being hit, and every stream is checked against
+// its path or its rejection.
 func TestUnicastReadSlotsReleasedOnEveryPath(t *testing.T) {
 	h, raw := newBudgetHost(t, UnicastConfig{
 		ReadTimeout:        50 * time.Millisecond,
@@ -234,106 +342,323 @@ func TestUnicastReadSlotsReleasedOnEveryPath(t *testing.T) {
 		MaxConcurrentReadsPerSubnet: 10, MaxConcurrentReadsNoIP: 4,
 		HandlerWorkers: 2, HandlerQueueSize: 4, HandlerQueuePerPeer: 4,
 	})
-	var delivered atomic.Int32
-	require.NoError(t, h.AddUnicastPubSub("test", func(context.Context, peer.AddrInfo, []byte) error {
-		delivered.Add(1)
-		return nil
-	}))
+	var rec pathRecorder
+	require.NoError(t, h.AddUnicastPubSub("test", rec.callback))
 	addrs := []string{
 		"/ip4/203.0.113.1/tcp/1", "/ip4/203.0.113.2/tcp/1", "/ip6/::ffff:203.0.113.1/tcp/1",
 		"/ip6/2001:db8::1/tcp/1", "/ip6/2001:db8::2/tcp/1", "",
 		"/ip4/192.0.2.1/tcp/1/p2p/" + testRelayID + "/p2p-circuit",
 	}
-	const n = 400
-	var wg sync.WaitGroup
-	var deadlineErrs, closeErrs atomic.Int32
-	for i := 0; i < n; i++ {
-		r, w := net.Pipe()
-		s := &addrStream{
-			hardeningStream: hardeningStream{remote: peer.ID(fmt.Sprintf("p%d", i%17))},
-			addr:            testMultiaddr(addrs[i%len(addrs)]),
-			pipe:            r,
-		}
-		kind := i % 6
-		switch kind {
-		case 4:
-			s.deadlineErr = fmt.Errorf("deadline")
-			deadlineErrs.Add(1)
-		case 5:
-			s.closeErr = fmt.Errorf("close")
-			closeErrs.Add(1)
-		}
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			defer r.Close()
-			raw.handler(s)
-		}()
-		go func() {
-			defer wg.Done()
-			defer w.Close()
-			switch kind {
-			case 0, 4, 5: // complete message
-				_, _ = w.Write([]byte("hello"))
-			case 1: // oversized
-				_, _ = w.Write(make([]byte, 64))
-			case 2: // empty message
-				return
-			case 3: // stalls until the read deadline; returns when the reader closes
-				_ = w.SetReadDeadline(time.Now().Add(5 * time.Second))
-				_, _ = w.Read(make([]byte, 1))
+
+	t.Run("each path", func(t *testing.T) {
+		for p := readPath(0); p < numReadPaths; p++ {
+			before := h.UnicastStats()
+			calls, panics := rec.calls.Load(), rec.panics.Load()
+			s, w := newPathStream(p, "single", addrs[int(p)%len(addrs)])
+			done := make(chan struct{})
+			go func() { raw.handler(s); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("path %d: handler did not return", p)
 			}
-		}()
-	}
-	wg.Wait()
-	waitUnicastHandlersIdle(t, h)
-	requireUnicastSlotsEmpty(t, h)
-	stats := h.UnicastStats()
-	require.NotZero(t, stats.ReadTimeouts)
-	require.Zero(t, stats.HandlerQueued)
-	t.Logf("delivered=%d stats=%+v", delivered.Load(), stats)
+			if w != nil {
+				_ = w.Close()
+			}
+			requirePathOutcome(t, p, s)
+			requireUnicastSlotsEmpty(t, h)
+			waitUnicastHandlersIdle(t, h)
+			after := h.UnicastStats()
+			require.Equal(t, before.ReadRejected, after.ReadRejected, "path %d", p)
+			wantTimeouts := uint64(0)
+			if p == pathTimeout {
+				wantTimeouts = 1
+			}
+			require.Equal(t, before.ReadTimeouts+wantTimeouts, after.ReadTimeouts, "path %d", p)
+			wantCalls := int32(0)
+			switch p {
+			case pathOK, pathEmpty, pathCloseErr, pathPanic:
+				wantCalls = 1
+			}
+			require.Equal(t, calls+wantCalls, rec.calls.Load(), "path %d", p)
+			if p == pathPanic {
+				require.Equal(t, panics+1, rec.panics.Load())
+			}
+		}
+		require.Equal(t, 2, rec.count("hello")) // ok and close error
+		require.Equal(t, 1, rec.count(""))
+		require.Equal(t, 1, rec.count("panic"))
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		before := h.UnicastStats()
+		calls := rec.calls.Load()
+		const n = 480
+		streams := make([]*addrStream, n)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < n; i++ {
+			s, w := newPathStream(readPath(i)%numReadPaths, peer.ID(fmt.Sprintf("p%d", i%17)), addrs[i%len(addrs)])
+			streams[i] = s
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				raw.handler(s)
+				if w != nil {
+					_ = w.Close()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		waitUnicastHandlersIdle(t, h)
+		requireUnicastSlotsEmpty(t, h)
+		var rejected, timeouts, readOK int
+		var taken [numReadPaths]int
+		for i, s := range streams {
+			p := readPath(i) % numReadPaths
+			if !s.deadlineSet {
+				// Rejected before reading: reset, never closed.
+				require.True(t, s.reset)
+				require.False(t, s.closed)
+				rejected++
+				continue
+			}
+			requirePathOutcome(t, p, s)
+			taken[p]++
+			switch p {
+			case pathTimeout:
+				timeouts++
+			case pathOK, pathEmpty, pathCloseErr, pathPanic:
+				readOK++
+			}
+		}
+		after := h.UnicastStats()
+		require.EqualValues(t, rejected, after.ReadRejected-before.ReadRejected)
+		require.EqualValues(t, timeouts, after.ReadTimeouts-before.ReadTimeouts)
+		// Every message read in full was either delivered or counted as dropped.
+		require.EqualValues(t, readOK, int64(rec.calls.Load()-calls)+int64(after.HandlerDropped-before.HandlerDropped))
+		require.NotZero(t, rejected)
+		require.Zero(t, after.HandlerQueued)
+		t.Logf("paths taken=%v rejected=%d stats=%+v", taken, rejected, after)
+	})
 }
 
-// Concurrent acquire and release over many sources keep every map bounded by
-// the slots in use and leave nothing behind.
-func TestUnicastReadSlotsConcurrentBounded(t *testing.T) {
-	cfg := UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsPerPeer: 4, MaxConcurrentReadsPerIP: 8, MaxConcurrentReadsPerSubnet: 12, MaxConcurrentReadsNoIP: 8}
-	var s unicastReadSlots
-	var wg sync.WaitGroup
-	var maxIPBuckets atomic.Int64
-	for g := 0; g < 16; g++ {
-		wg.Add(1)
-		go func(seed int64) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(seed))
-			for i := 0; i < 2000; i++ {
-				var addr multiaddr.Multiaddr
-				switch rng.Intn(4) {
-				case 0:
-					addr = multiaddr.StringCast(fmt.Sprintf("/ip6/2001:db8:%x:%x::1/tcp/1", rng.Intn(4), rng.Intn(1<<16)))
-				case 1:
-					addr = multiaddr.StringCast(fmt.Sprintf("/ip4/10.0.%d.%d/tcp/1", rng.Intn(4), rng.Intn(256)))
-				case 2:
-					addr = multiaddr.StringCast(fmt.Sprintf("/ip6/::ffff:10.0.%d.%d/tcp/1", rng.Intn(4), rng.Intn(256)))
-				}
-				release, reason := s.acquire(&cfg, peer.ID(fmt.Sprint(rng.Intn(64))), unicastSourceOf(addr))
-				n := s.ipBuckets.Load()
-				for m := maxIPBuckets.Load(); n > m && !maxIPBuckets.CompareAndSwap(m, n); m = maxIPBuckets.Load() {
-				}
-				if reason == rejectNone {
-					release()
-				}
-			}
-		}(int64(g))
-	}
-	wg.Wait()
-	require.LessOrEqual(t, maxIPBuckets.Load(), int64(cfg.MaxConcurrentReads))
+type panickingStream struct{ addrStream }
+
+func (s *panickingStream) SetReadDeadline(time.Time) error { panic("read path panic") }
+
+// A panic on the read path still returns the read slot.
+func TestUnicastReadSlotReleasedOnPanic(t *testing.T) {
+	h, raw := newBudgetHost(t, UnicastConfig{})
+	require.NoError(t, h.AddUnicastPubSub("test", func(context.Context, peer.AddrInfo, []byte) error { return nil }))
+	s := &panickingStream{addrStream{hardeningStream: hardeningStream{remote: "p"}, addr: testMultiaddr("/ip4/203.0.113.9/tcp/1")}}
+	require.PanicsWithValue(t, "read path panic", func() { raw.handler(s) })
+	requireUnicastSlotsEmpty(t, h)
+}
+
+// requireReadSlotsEmpty checks that a slot table has nothing left.
+func requireReadSlotsEmpty(t *testing.T, s *unicastReadSlots) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	require.Zero(t, s.active)
 	require.Zero(t, s.noIP)
 	require.Empty(t, s.byPeer)
 	require.Empty(t, s.byIP)
 	require.Empty(t, s.bySubnet)
-	require.Zero(t, s.activeGauge.Load())
+	active, ip, subnet := s.readGauges()
+	require.Zero(t, active+ip+subnet)
+}
+
+// Concurrent acquirers fill the global pool exactly, everything beyond it is
+// rejected by the global limit, and every map drains to empty.
+func TestUnicastReadSlotsConcurrentFill(t *testing.T) {
+	cfg := UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsPerPeer: 4, MaxConcurrentReadsPerIP: 8, MaxConcurrentReadsPerSubnet: 12, MaxConcurrentReadsNoIP: 8}
+	var s unicastReadSlots
+	// Sources that fit every per-source limit together: 8 without an IP (the
+	// no-IP limit), and 24 IPs in distinct subnets.
+	source := func(round string, i int) unicastSource {
+		switch {
+		case i%4 == 3:
+			return unicastSource{}
+		case i%2 == 0:
+			return unicastSourceOf(multiaddr.StringCast(fmt.Sprintf("/ip4/10.%d.%s.1/tcp/1", i, round)))
+		}
+		return unicastSourceOf(multiaddr.StringCast(fmt.Sprintf("/ip6/2001:db8:%x:%s::1/tcp/1", i, round)))
+	}
+	n := cfg.MaxConcurrentReads
+	releases := make([]func(), n)
+	reasons := make([]unicastReject, n)
+	var acquired sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		acquired.Add(1)
+		go func() {
+			defer acquired.Done()
+			<-start
+			releases[i], reasons[i] = s.acquire(&cfg, peer.ID(fmt.Sprintf("fill-%d", i)), source("1", i))
+		}()
+	}
+	close(start)
+	acquired.Wait()
+	for i, r := range reasons {
+		require.Equal(t, rejectNone, r, "acquirer %d", i)
+	}
+	active, ip, subnet := s.readGauges()
+	require.EqualValues(t, n, active)
+	require.EqualValues(t, 24, ip)
+	require.EqualValues(t, 24, subnet)
+
+	// The pool is full: fresh peers on fresh sources are all refused by the
+	// global limit and take nothing.
+	over := make([]unicastReject, n)
+	start = make(chan struct{})
+	for i := 0; i < n; i++ {
+		acquired.Add(1)
+		go func() {
+			defer acquired.Done()
+			<-start
+			var release func()
+			release, over[i] = s.acquire(&cfg, peer.ID(fmt.Sprintf("over-%d", i)), source("2", i))
+			if release != nil {
+				release()
+			}
+		}()
+	}
+	close(start)
+	acquired.Wait()
+	for i, r := range over {
+		require.Equal(t, rejectGlobal, r, "over %d", i)
+	}
+	require.EqualValues(t, n, s.rejected[rejectGlobal].Load())
+	active2, ip2, subnet2 := s.readGauges()
+	require.Equal(t, [3]int64{active, ip, subnet}, [3]int64{active2, ip2, subnet2})
+
+	// Concurrent releases drain every map.
+	start = make(chan struct{})
+	for i := 0; i < n; i++ {
+		acquired.Add(1)
+		go func() {
+			defer acquired.Done()
+			<-start
+			releases[i]()
+		}()
+	}
+	close(start)
+	acquired.Wait()
+	requireReadSlotsEmpty(t, &s)
+}
+
+// Rounds of more acquirers than slots over random sources: within a round
+// every slot is held until all acquirers are done, the accepted count matches
+// the gauge, and a concurrent reader never sees buckets above active reads.
+func TestUnicastReadSlotsConcurrentBounded(t *testing.T) {
+	cfg := UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsPerPeer: 4, MaxConcurrentReadsPerIP: 8, MaxConcurrentReadsPerSubnet: 12, MaxConcurrentReadsNoIP: 8}
+	var s unicastReadSlots
+	var stop atomic.Bool
+	var violations, samples atomic.Int64
+	probe := make(chan struct{})
+	go func() {
+		defer close(probe)
+		for !stop.Load() {
+			active, ip, subnet := s.readGauges()
+			if ip > active || subnet > active || active > int64(cfg.MaxConcurrentReads) {
+				violations.Add(1)
+			}
+			samples.Add(1)
+		}
+	}()
+	const workers, rounds = 64, 50
+	var totalRejected int
+	for round := 0; round < rounds; round++ {
+		releases := make([]func(), workers)
+		var acquired sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < workers; g++ {
+			acquired.Add(1)
+			go func() {
+				defer acquired.Done()
+				rng := rand.New(rand.NewSource(int64(round*workers + g)))
+				var addr multiaddr.Multiaddr
+				switch rng.Intn(4) {
+				case 0:
+					addr = multiaddr.StringCast(fmt.Sprintf("/ip6/2001:db8:%x:%x::1/tcp/1", rng.Intn(4), rng.Intn(1<<16)))
+				case 1:
+					addr = multiaddr.StringCast(fmt.Sprintf("/ip4/10.0.%d.%d/tcp/1", rng.Intn(4), rng.Intn(8)))
+				case 2:
+					addr = multiaddr.StringCast(fmt.Sprintf("/ip6/::ffff:10.0.%d.%d/tcp/1", rng.Intn(4), rng.Intn(8)))
+				}
+				<-start
+				releases[g], _ = s.acquire(&cfg, peer.ID(fmt.Sprint(rng.Intn(24))), unicastSourceOf(addr))
+			}()
+		}
+		close(start)
+		acquired.Wait()
+		accepted := 0
+		for _, r := range releases {
+			if r != nil {
+				accepted++
+			}
+		}
+		active, ip, _ := s.readGauges()
+		require.EqualValues(t, accepted, active)
+		require.LessOrEqual(t, accepted, cfg.MaxConcurrentReads)
+		require.LessOrEqual(t, ip, active)
+		totalRejected += workers - accepted
+		var released sync.WaitGroup
+		for _, r := range releases {
+			if r != nil {
+				released.Add(1)
+				go func() { defer released.Done(); r() }()
+			}
+		}
+		released.Wait()
+		requireReadSlotsEmpty(t, &s)
+	}
+	stop.Store(true)
+	<-probe
+	require.Zero(t, violations.Load(), "gauge snapshot had buckets above active reads")
+	require.NotZero(t, samples.Load())
+	var byReason uint64
+	for i := range s.rejected {
+		byReason += s.rejected[i].Load()
+	}
+	require.EqualValues(t, totalRejected, byReason)
+	require.NotZero(t, s.rejected[rejectGlobal].Load())
+}
+
+func TestUnicastGaugePacking(t *testing.T) {
+	var s unicastReadSlots
+	s.gauges.Store(packGauges(300, 200, 100))
+	active, ip, subnet := s.readGauges()
+	require.Equal(t, [3]int64{300, 200, 100}, [3]int64{active, ip, subnet})
+	// Values beyond the field width saturate and keep their order.
+	s.gauges.Store(packGauges(gaugeMax+5, gaugeMax+1, 7))
+	active, ip, subnet = s.readGauges()
+	require.Equal(t, [3]int64{gaugeMax, gaugeMax, 7}, [3]int64{active, ip, subnet})
+}
+
+// Callers that copy DefaultUnicastConfig and change one limit get a valid
+// configuration whose derived limits follow the final values (real NewHost).
+func TestUnicastConfigCopiedDefaults(t *testing.T) {
+	small := DefaultUnicastConfig
+	small.MaxConcurrentReads = 32
+	h := newUnicastTestHost(t, "small", SecureIO(), WithUnicastConfig(small))
+	require.Equal(t, 32, h.cfg.Unicast.MaxConcurrentReads)
+	require.Equal(t, 16, h.cfg.Unicast.MaxConcurrentReadsPerIP)
+	require.Equal(t, 16, h.cfg.Unicast.MaxConcurrentReadsNoIP)
+
+	perIP := DefaultUnicastConfig
+	perIP.MaxConcurrentReadsPerIP = 10
+	h = newUnicastTestHost(t, "perip", SecureIO(), WithUnicastConfig(perIP))
+	require.Equal(t, 10, h.cfg.Unicast.MaxConcurrentReadsPerIP)
+	require.Equal(t, 10, h.cfg.Unicast.MaxConcurrentReadsNoIP)
+
+	h = newUnicastTestHost(t, "default", SecureIO(), WithUnicastConfig(DefaultUnicastConfig))
+	require.Equal(t, 64, h.cfg.Unicast.MaxConcurrentReadsPerIP)
+	require.Equal(t, 64, h.cfg.Unicast.MaxConcurrentReadsNoIP)
 }
 
 func TestUnicastReadLimitDefaults(t *testing.T) {

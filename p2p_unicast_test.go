@@ -588,7 +588,9 @@ func TestUnicastConfigValidation(t *testing.T) {
 	h := newUnicastTestHost(t, "defaults", SecureIO(), WithUnicastConfig(UnicastConfig{HandlerWorkers: 2}), WithPeerBlockListSize(16))
 	want := DefaultUnicastConfig
 	want.HandlerWorkers = 2
-	want.HandlerRunningPerPeer = 1 // leaves a worker for other peers
+	want.HandlerRunningPerPeer = 1    // leaves a worker for other peers
+	want.MaxConcurrentReadsPerIP = 64 // derived: MaxConcurrentReads/4
+	want.MaxConcurrentReadsNoIP = 64  // derived: MaxConcurrentReadsPerIP
 	require.Equal(t, want, h.cfg.Unicast)
 	require.Equal(t, 16, h.peerManager.maxBlacklistEntries)
 }

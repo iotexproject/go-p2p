@@ -26,13 +26,16 @@ import (
 // A zero field takes its value from DefaultUnicastConfig.
 type UnicastConfig struct {
 	// ReadTimeout is the absolute time an inbound stream may take to deliver
-	// its whole message.
+	// its whole message. The read slot is also held while the stream is
+	// closed or reset after the read, which ReadTimeout does not bound, so a
+	// slot may be held somewhat longer; the read limits cover that phase too.
 	ReadTimeout time.Duration `yaml:"readTimeout"`
 	// WriteTimeout bounds one outbound Unicast call, from connecting through
 	// closing the stream. A caller deadline that is earlier takes precedence.
 	WriteTimeout time.Duration `yaml:"writeTimeout"`
 	// MaxConcurrentReads is the number of inbound streams being read at once,
-	// summed over all peers. Each read buffers at most MaxMessageSize+1 bytes.
+	// summed over all peers, including streams being closed or reset after
+	// their read. Each read buffers at most MaxMessageSize+1 bytes.
 	MaxConcurrentReads int `yaml:"maxConcurrentReads"`
 	// MaxConcurrentReadsPerPeer is the number of inbound streams of one peer
 	// being read at once.
@@ -41,8 +44,9 @@ type UnicastConfig struct {
 	// once from one remote IPv4 address or IPv6 /64, summed over the peer IDs
 	// using it. An IPv4-mapped IPv6 address counts as the IPv4 address.
 	// Loopback and private addresses are not exempt. Zero means
-	// max(MaxConcurrentReadsPerPeer, MaxConcurrentReads/4), 64 with the
-	// defaults.
+	// max(MaxConcurrentReadsPerPeer, MaxConcurrentReads/4) of the final
+	// configuration, 64 with the defaults; DefaultUnicastConfig leaves it zero
+	// so that a copy with a smaller MaxConcurrentReads stays valid.
 	MaxConcurrentReadsPerIP int `yaml:"maxConcurrentReadsPerIP"`
 	// MaxConcurrentReadsPerSubnet is the number of inbound streams being read
 	// at once from one IPv4 /24 or IPv6 /48. Zero disables the subnet limit,
@@ -50,8 +54,9 @@ type UnicastConfig struct {
 	MaxConcurrentReadsPerSubnet int `yaml:"maxConcurrentReadsPerSubnet"`
 	// MaxConcurrentReadsNoIP is the number of inbound streams being read at
 	// once over connections without a usable remote IP, such as relayed
-	// connections. They all share this one bucket. Zero means
-	// MaxConcurrentReadsPerIP.
+	// connections. They all share this one bucket. Zero means the final
+	// MaxConcurrentReadsPerIP; DefaultUnicastConfig leaves it zero so that it
+	// follows that limit.
 	MaxConcurrentReadsNoIP int `yaml:"maxConcurrentReadsNoIP"`
 	// HandlerWorkers is the number of unicast callbacks running at once.
 	HandlerWorkers int `yaml:"handlerWorkers"`
@@ -81,14 +86,14 @@ type UnicastConfig struct {
 	CloseTimeout time.Duration `yaml:"closeTimeout"`
 }
 
-// DefaultUnicastConfig is the default unicast resource configuration.
+// DefaultUnicastConfig is the default unicast resource configuration. Fields
+// whose default derives from other fields (MaxConcurrentReadsPerIP,
+// MaxConcurrentReadsNoIP) are zero here and filled in by NewHost.
 var DefaultUnicastConfig = UnicastConfig{
 	ReadTimeout:               15 * time.Second,
 	WriteTimeout:              15 * time.Second,
 	MaxConcurrentReads:        256,
 	MaxConcurrentReadsPerPeer: 16,
-	MaxConcurrentReadsPerIP:   64,
-	MaxConcurrentReadsNoIP:    64,
 	HandlerWorkers:            16,
 	HandlerRunningPerPeer:     4,
 	HandlerQueueSize:          1024,
@@ -203,6 +208,8 @@ func (c UnicastConfig) validate(maxMessageSize int) error {
 // UnicastStats reports inbound unicast counters and gauges. Counters only
 // grow; gauges are current values. Every field is read from an atomic, so
 // UnicastStats takes no lock and can be polled for metrics at any rate.
+// ReadsActive, IPBuckets and SubnetBuckets come from one snapshot; the other
+// fields are sampled independently and may be a moment apart.
 type UnicastStats struct {
 	// ReadRejected counts streams reset because a read limit was reached. It
 	// is the sum of the ReadRejected* counters by reason.
@@ -228,10 +235,11 @@ type UnicastStats struct {
 	// in use, all sources).
 	ReadsActive int64
 	// IPBuckets is the number of IP buckets holding a read slot. It is at
-	// most ReadsActive.
+	// most ReadsActive of the same snapshot.
 	IPBuckets int64
-	// SubnetBuckets is the number of subnet buckets holding a read slot; it
-	// stays zero while the subnet limit is disabled.
+	// SubnetBuckets is the number of subnet buckets holding a read slot. It
+	// is at most ReadsActive of the same snapshot and stays zero while the
+	// subnet limit is disabled.
 	SubnetBuckets int64
 	// HandlerQueued is the number of read messages waiting for a handler
 	// worker.
@@ -248,10 +256,8 @@ func (h *Host) UnicastStats() UnicastStats {
 		ReadRejectedSubnet: r.rejected[rejectSubnet].Load(),
 		ReadRejectedNoIP:   r.rejected[rejectNoIP].Load(),
 		ReadTimeouts:       r.timeouts.Load(),
-		ReadsActive:        r.activeGauge.Load(),
-		IPBuckets:          r.ipBuckets.Load(),
-		SubnetBuckets:      r.subnetBuckets.Load(),
 	}
+	s.ReadsActive, s.IPBuckets, s.SubnetBuckets = r.readGauges()
 	s.ReadRejected = s.ReadRejectedGlobal + s.ReadRejectedPeer + s.ReadRejectedIP + s.ReadRejectedSubnet + s.ReadRejectedNoIP
 	if h.unicastHandlers != nil {
 		s.HandlerDropped = h.unicastHandlers.dropped.Load()
@@ -261,7 +267,7 @@ func (h *Host) UnicastStats() UnicastStats {
 }
 
 // handleUnicastStream reads one message from an inbound stream and hands it to
-// the handler pool. The read slot is held only while reading.
+// the handler pool. The read slot is held while reading and closing the stream.
 func (h *Host) handleUnicastStream(stream core.Stream, callback HandleUnicast) {
 	remotePeer := stream.Conn().RemotePeer()
 	if h.peerManager != nil && h.peerManager.Blocked(remotePeer) {
@@ -282,8 +288,12 @@ func (h *Host) handleUnicastStream(stream core.Stream, callback HandleUnicast) {
 		_ = stream.Reset()
 		return
 	}
-	data, ok := h.readUnicastStream(stream)
-	releaseSlot()
+	// The slot is returned when the read ends, also if it panics, and covers
+	// the Close or Reset of the stream.
+	data, ok := func() ([]byte, bool) {
+		defer releaseSlot()
+		return h.readUnicastStream(stream)
+	}()
 	if !ok {
 		return
 	}

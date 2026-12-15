@@ -106,7 +106,7 @@ func (r unicastReject) String() string {
 // has at most MaxConcurrentReads entries whatever the number of peer IDs or
 // addresses the remote side uses.
 //
-// The counters are mirrored in atomics so that stats never take the lock.
+// The counts are mirrored in atomics so that stats never take the lock.
 type unicastReadSlots struct {
 	mu       sync.Mutex
 	active   int
@@ -115,11 +115,31 @@ type unicastReadSlots struct {
 	bySubnet map[netip.Prefix]int
 	noIP     int
 
-	activeGauge   atomic.Int64
-	ipBuckets     atomic.Int64
-	subnetBuckets atomic.Int64
-	rejected      [numUnicastRejects]atomic.Uint64
-	timeouts      atomic.Uint64
+	// gauges holds active, IP bucket and subnet bucket counts packed in one
+	// word, so that a reader sees all three from the same moment.
+	gauges   atomic.Uint64
+	rejected [numUnicastRejects]atomic.Uint64
+	timeouts atomic.Uint64
+}
+
+// Each packed gauge has gaugeBits bits and saturates at gaugeMax. Saturation
+// keeps the order between them (buckets <= active), and gaugeMax is far above
+// any practical MaxConcurrentReads, since each read may buffer a whole message.
+const (
+	gaugeBits = 21
+	gaugeMax  = 1<<gaugeBits - 1
+)
+
+func packGauges(active, ipBuckets, subnetBuckets int) uint64 {
+	sat := func(v int) uint64 { return uint64(min(max(v, 0), gaugeMax)) }
+	return sat(active) | sat(ipBuckets)<<gaugeBits | sat(subnetBuckets)<<(2*gaugeBits)
+}
+
+// readGauges returns the active reads and the IP and subnet bucket counts as
+// one consistent snapshot.
+func (s *unicastReadSlots) readGauges() (active, ipBuckets, subnetBuckets int64) {
+	g := s.gauges.Load()
+	return int64(g & gaugeMax), int64(g >> gaugeBits & gaugeMax), int64(g >> (2 * gaugeBits) & gaugeMax)
 }
 
 // acquire takes a slot at every level or none. The returned release gives
@@ -188,9 +208,7 @@ func (s *unicastReadSlots) release(p peer.ID, src unicastSource, subnet bool) {
 }
 
 func (s *unicastReadSlots) publishLocked() {
-	s.activeGauge.Store(int64(s.active))
-	s.ipBuckets.Store(int64(len(s.byIP)))
-	s.subnetBuckets.Store(int64(len(s.bySubnet)))
+	s.gauges.Store(packGauges(s.active, len(s.byIP), len(s.bySubnet)))
 }
 
 // decrement lowers a bucket and removes it when it reaches zero.
