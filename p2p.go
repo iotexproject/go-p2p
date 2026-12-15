@@ -34,6 +34,8 @@ import (
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	yamux "github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	connmgr "github.com/libp2p/go-libp2p/p2p/net/connmgr"
+	noise "github.com/libp2p/go-libp2p/p2p/security/noise"
+	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 )
 
@@ -79,6 +81,12 @@ type (
 		// list tracks, including peers below the block threshold.
 		PeerBlockListSize int           `yaml:"peerBlockListSize"`
 		Unicast           UnicastConfig `yaml:"unicast"`
+		// DisableNoise stops offering the /noise security protocol (classical
+		// X25519 only), so peers cannot downgrade to it. Requires SecureIO.
+		// Leaving only /tls/1.0.0 preserves Go 1.24+'s default X25519MLKEM768
+		// hybrid key exchange between upgraded peers without allowing fallback
+		// to /noise.
+		DisableNoise bool `yaml:"disableNoise"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -293,6 +301,14 @@ func WithPeerBlockListSize(size int) Option {
 	}
 }
 
+// DisableNoise stops offering the /noise security protocol. See Config.DisableNoise.
+func DisableNoise() Option {
+	return func(cfg *Config) error {
+		cfg.DisableNoise = true
+		return nil
+	}
+}
+
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
 	host                core.Host
@@ -343,6 +359,10 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if cfg.PeerBlockListSize < 0 {
 		return nil, errors.New("peer block list size must not be negative")
 	}
+	securityOpts, securityIDs, err := securityOptions(&cfg)
+	if err != nil {
+		return nil, err
+	}
 	ip, err := EnsureIPv4(cfg.HostName)
 	if err != nil {
 		return nil, err
@@ -392,7 +412,6 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 			return addrs
 		}),
 		libp2p.Identity(prikey),
-		libp2p.DefaultSecurity,
 		libp2p.Transport(func(upgrader transport.Upgrader) *tcp.TcpTransport {
 			tp, err := tcp.NewTCPTransport(upgrader, &network.NullResourceManager{}, nil, tcp.WithConnectionTimeout(cfg.ConnectTimeout))
 			if err != nil {
@@ -432,9 +451,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		opts = append(opts, libp2p.ResourceManager(rm))
 	}
 
-	if !cfg.SecureIO {
-		opts = append(opts, libp2p.NoSecurity)
-	}
+	opts = append(opts, securityOpts...)
 
 	// relay option
 	if cfg.Relay == "active" {
@@ -462,7 +479,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	kad, err := dht.New(ctx, host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
+	kad, err := dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
 	if err != nil {
 		return nil, err
 	}
@@ -523,7 +540,8 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	Logger().Info("P2p host started.",
 		zap.Strings("address", addrs),
 		zap.Bool("secureIO", myHost.cfg.SecureIO),
-		zap.Bool("gossip", myHost.cfg.Gossip))
+		zap.Bool("gossip", myHost.cfg.Gossip),
+		zap.Any("security", securityIDs))
 	return &myHost, nil
 }
 
@@ -739,6 +757,27 @@ func (h *Host) Neighbors(ctx context.Context) []core.PeerAddrInfo {
 // ConnectedPeers returns the connected peers' addrinfo
 func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 	return h.peerManager.ConnectedPeers()
+}
+
+// securityOptions returns the libp2p security options for cfg, together with
+// the offered security protocol IDs in preference order.
+func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {
+	if !cfg.SecureIO {
+		if cfg.DisableNoise {
+			return nil, nil, errors.New("DisableNoise requires SecureIO to be enabled")
+		}
+		// Unchanged from previous releases: DefaultSecurity followed by
+		// NoSecurity. Note that go-libp2p rejects this combination ("cannot use
+		// security transports with an insecure libp2p configuration"); fixing
+		// insecure mode is out of scope here.
+		return []libp2p.Option{libp2p.DefaultSecurity, libp2p.NoSecurity}, nil, nil
+	}
+	if cfg.DisableNoise {
+		return []libp2p.Option{libp2p.Security(libp2ptls.ID, libp2ptls.New)},
+			[]protocol.ID{libp2ptls.ID}, nil
+	}
+	return []libp2p.Option{libp2p.DefaultSecurity},
+		[]protocol.ID{libp2ptls.ID, noise.ID}, nil
 }
 
 // Close closes the host
