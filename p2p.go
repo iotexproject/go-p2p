@@ -9,7 +9,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru"
@@ -311,25 +310,23 @@ func DisableNoise() Option {
 
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
-	host                core.Host
-	cfg                 Config
-	topics              map[string]bool
-	kad                 *dht.IpfsDHT
-	kadKey              cid.Cid
-	pubsub              *pubsub.PubSub
-	pubs                map[string]*pubsub.Topic
-	blacklist           *LRUBlacklist
-	subs                map[string]*pubsub.Subscription
-	close               chan interface{}
-	ctx                 context.Context
-	peersLimiters       *lru.Cache
-	unicastLimiter      *lru.Cache
-	unicastMutex        sync.Mutex
-	activeUnicast       int
-	activeUnicastByPeer map[peer.ID]int
-	unicastReadRejected atomic.Uint64
-	unicastHandlers     *unicastHandlerPool
-	peerManager         *peerManager
+	host            core.Host
+	cfg             Config
+	topics          map[string]bool
+	kad             *dht.IpfsDHT
+	kadKey          cid.Cid
+	pubsub          *pubsub.PubSub
+	pubs            map[string]*pubsub.Topic
+	blacklist       *LRUBlacklist
+	subs            map[string]*pubsub.Subscription
+	close           chan interface{}
+	ctx             context.Context
+	peersLimiters   *lru.Cache
+	unicastLimiter  *lru.Cache
+	unicastMutex    sync.Mutex
+	unicastReads    unicastReadSlots
+	unicastHandlers *unicastHandlerPool
+	peerManager     *peerManager
 }
 
 func p2pMessageInspector(h *Host) func(peerID peer.ID, msg *pubsub.RPC) error {

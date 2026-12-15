@@ -342,10 +342,12 @@ func TestUnicastHandlerBudgetDropsWhenFull(t *testing.T) {
 	send("p1") // queued
 	send("p2") // workers+queue full
 	require.EqualValues(t, 1, h.UnicastStats().HandlerDropped)
+	require.EqualValues(t, 1, h.UnicastStats().HandlerQueued)
 	requireUnicastSlotsEmpty(t, h)
 	once.Do(func() { close(release) })
 	waitUnicastHandlersIdle(t, h)
 	require.EqualValues(t, 2, calls.Load())
+	require.Zero(t, h.UnicastStats().HandlerQueued)
 }
 
 // One peer cannot use the whole handler budget.
@@ -454,9 +456,11 @@ func TestUnicastHandlerContextAndClose(t *testing.T) {
 		raw.handler(&hardeningStream{reader: bytes.NewReader([]byte("x")), remote: "p"})
 		<-entered
 		raw.handler(&hardeningStream{reader: bytes.NewReader([]byte("queued")), remote: "p"})
+		require.EqualValues(t, 1, h.UnicastStats().HandlerQueued)
 		closeHandlersWithin(t, h, time.Second)
 		require.True(t, finished.Load())
 		require.EqualValues(t, 1, h.UnicastStats().HandlerDropped)
+		require.Zero(t, h.UnicastStats().HandlerQueued)
 		waitUnicastHandlersIdle(t, h)
 		// Messages after close are dropped.
 		s := &hardeningStream{reader: bytes.NewReader([]byte("late")), remote: "p"}
@@ -528,6 +532,12 @@ func TestUnicastConfigValidation(t *testing.T) {
 		{"per-peer running holds every worker", WithUnicastConfig(UnicastConfig{HandlerWorkers: 4, HandlerRunningPerPeer: 4})},
 		{"per-peer bytes above total", WithUnicastConfig(UnicastConfig{HandlerQueueBytes: 64 << 20, HandlerQueueBytesPerPeer: 65 << 20})},
 		{"per-peer bytes below message size", WithUnicastConfig(UnicastConfig{HandlerQueueBytesPerPeer: 1 << 20})},
+		{"negative per-IP reads", WithUnicastConfig(UnicastConfig{MaxConcurrentReadsPerIP: -1})},
+		{"negative subnet reads", WithUnicastConfig(UnicastConfig{MaxConcurrentReadsPerSubnet: -1})},
+		{"negative no-IP reads", WithUnicastConfig(UnicastConfig{MaxConcurrentReadsNoIP: -1})},
+		{"per-IP reads above total", WithUnicastConfig(UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsPerIP: 33})},
+		{"subnet reads above total", WithUnicastConfig(UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsPerSubnet: 33})},
+		{"no-IP reads above total", WithUnicastConfig(UnicastConfig{MaxConcurrentReads: 32, MaxConcurrentReadsNoIP: 33})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := NewHost(ctx, Port(0), MasterKey(t.Name()), SecureIO(), tc.opt)

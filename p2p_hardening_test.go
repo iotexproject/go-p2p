@@ -300,6 +300,7 @@ func TestUnicastReadTimeout(t *testing.T) {
 	waitUnicastHandlersIdle(t, h)
 	require.False(t, called.Load())
 	requireUnicastSlotsEmpty(t, h)
+	require.EqualValues(t, 1, h.UnicastStats().ReadTimeouts)
 }
 
 func TestUnicastOutboundWriteDeadline(t *testing.T) {
@@ -421,9 +422,9 @@ func TestUnicastConcurrentStreamCap(t *testing.T) {
 		requireUnicastSlotsEmpty(t, h)
 	})
 	activeReads := func() int {
-		h.unicastMutex.Lock()
-		defer h.unicastMutex.Unlock()
-		return h.activeUnicast
+		h.unicastReads.mu.Lock()
+		defer h.unicastReads.mu.Unlock()
+		return h.unicastReads.active
 	}
 	for i := 0; i < h.cfg.Unicast.MaxConcurrentReads; i++ {
 		p := peer.ID(fmt.Sprintf("peer-%d", i/h.cfg.Unicast.MaxConcurrentReadsPerPeer))
@@ -445,16 +446,27 @@ func TestUnicastConcurrentStreamCap(t *testing.T) {
 	s := &hardeningStream{reader: bytes.NewReader(nil), remote: "other"}
 	raw.handler(s)
 	require.True(t, s.reset)
-	require.EqualValues(t, 2, h.UnicastStats().ReadRejected)
+	stats := h.UnicastStats()
+	require.EqualValues(t, 2, stats.ReadRejected)
+	require.EqualValues(t, 1, stats.ReadRejectedPeer)
+	require.EqualValues(t, 1, stats.ReadRejectedGlobal)
 	require.Zero(t, callbacks.Load())
 }
 
 func requireUnicastSlotsEmpty(t *testing.T, h *Host) {
 	t.Helper()
-	h.unicastMutex.Lock()
-	defer h.unicastMutex.Unlock()
-	require.Zero(t, h.activeUnicast)
-	require.Empty(t, h.activeUnicastByPeer)
+	r := &h.unicastReads
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	require.Zero(t, r.active)
+	require.Zero(t, r.noIP)
+	require.Empty(t, r.byPeer)
+	require.Empty(t, r.byIP)
+	require.Empty(t, r.bySubnet)
+	s := h.UnicastStats()
+	require.Zero(t, s.ReadsActive)
+	require.Zero(t, s.IPBuckets)
+	require.Zero(t, s.SubnetBuckets)
 }
 
 func TestUnicastBlockedPeerKeepsExpiry(t *testing.T) {
