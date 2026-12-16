@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,17 +26,38 @@ import (
 // A zero field takes its value from DefaultUnicastConfig.
 type UnicastConfig struct {
 	// ReadTimeout is the absolute time an inbound stream may take to deliver
-	// its whole message.
+	// its whole message. The read slot is also held while the stream is
+	// closed or reset after the read, which ReadTimeout does not bound, so a
+	// slot may be held somewhat longer; the read limits cover that phase too.
 	ReadTimeout time.Duration `yaml:"readTimeout"`
 	// WriteTimeout bounds one outbound Unicast call, from connecting through
 	// closing the stream. A caller deadline that is earlier takes precedence.
 	WriteTimeout time.Duration `yaml:"writeTimeout"`
 	// MaxConcurrentReads is the number of inbound streams being read at once,
-	// summed over all peers. Each read buffers at most MaxMessageSize+1 bytes.
+	// summed over all peers, including streams being closed or reset after
+	// their read. Each read buffers at most MaxMessageSize+1 bytes.
 	MaxConcurrentReads int `yaml:"maxConcurrentReads"`
 	// MaxConcurrentReadsPerPeer is the number of inbound streams of one peer
 	// being read at once.
 	MaxConcurrentReadsPerPeer int `yaml:"maxConcurrentReadsPerPeer"`
+	// MaxConcurrentReadsPerIP is the number of inbound streams being read at
+	// once from one remote IPv4 address or IPv6 /64, summed over the peer IDs
+	// using it. An IPv4-mapped IPv6 address counts as the IPv4 address.
+	// Loopback and private addresses are not exempt. Zero means
+	// max(MaxConcurrentReadsPerPeer, MaxConcurrentReads/4) of the final
+	// configuration, 64 with the defaults; DefaultUnicastConfig leaves it zero
+	// so that a copy with a smaller MaxConcurrentReads stays valid.
+	MaxConcurrentReadsPerIP int `yaml:"maxConcurrentReadsPerIP"`
+	// MaxConcurrentReadsPerSubnet is the number of inbound streams being read
+	// at once from one IPv4 /24 or IPv6 /48. Zero disables the subnet limit,
+	// which is the default.
+	MaxConcurrentReadsPerSubnet int `yaml:"maxConcurrentReadsPerSubnet"`
+	// MaxConcurrentReadsNoIP is the number of inbound streams being read at
+	// once over connections without a usable remote IP, such as relayed
+	// connections. They all share this one bucket. Zero means the final
+	// MaxConcurrentReadsPerIP; DefaultUnicastConfig leaves it zero so that it
+	// follows that limit.
+	MaxConcurrentReadsNoIP int `yaml:"maxConcurrentReadsNoIP"`
 	// HandlerWorkers is the number of unicast callbacks running at once.
 	HandlerWorkers int `yaml:"handlerWorkers"`
 	// HandlerRunningPerPeer is the number of callbacks of one peer running at
@@ -64,7 +86,9 @@ type UnicastConfig struct {
 	CloseTimeout time.Duration `yaml:"closeTimeout"`
 }
 
-// DefaultUnicastConfig is the default unicast resource configuration.
+// DefaultUnicastConfig is the default unicast resource configuration. Fields
+// whose default derives from other fields (MaxConcurrentReadsPerIP,
+// MaxConcurrentReadsNoIP) are zero here and filled in by NewHost.
 var DefaultUnicastConfig = UnicastConfig{
 	ReadTimeout:               15 * time.Second,
 	WriteTimeout:              15 * time.Second,
@@ -104,6 +128,14 @@ func (c UnicastConfig) withDefaults(maxMessageSize int) UnicastConfig {
 	}
 	if c.MaxConcurrentReadsPerPeer == 0 {
 		c.MaxConcurrentReadsPerPeer = d.MaxConcurrentReadsPerPeer
+	}
+	// One IP may hold a quarter of the pool, and at least what one peer may.
+	if c.MaxConcurrentReadsPerIP == 0 {
+		c.MaxConcurrentReadsPerIP = max(c.MaxConcurrentReadsPerPeer, c.MaxConcurrentReads/4)
+	}
+	// Connections without an IP share one bucket, sized like one IP.
+	if c.MaxConcurrentReadsNoIP == 0 {
+		c.MaxConcurrentReadsNoIP = c.MaxConcurrentReadsPerIP
 	}
 	if c.HandlerWorkers == 0 {
 		c.HandlerWorkers = d.HandlerWorkers
@@ -150,11 +182,16 @@ func (c UnicastConfig) validate(maxMessageSize int) error {
 	case c.ReadTimeout < 0, c.WriteTimeout < 0, c.CloseTimeout < 0:
 		return errors.New("unicast timeouts must not be negative")
 	case c.MaxConcurrentReads < 0, c.MaxConcurrentReadsPerPeer < 0,
+		c.MaxConcurrentReadsPerIP < 0, c.MaxConcurrentReadsPerSubnet < 0, c.MaxConcurrentReadsNoIP < 0,
 		c.HandlerWorkers < 0, c.HandlerRunningPerPeer < 0, c.HandlerQueueSize < 0, c.HandlerQueuePerPeer < 0,
 		c.HandlerQueueBytes < 0, c.HandlerQueueBytesPerPeer < 0:
 		return errors.New("unicast limits must not be negative")
 	case c.MaxConcurrentReadsPerPeer > c.MaxConcurrentReads:
 		return errors.New("unicast per-peer read limit exceeds the total read limit")
+	case c.MaxConcurrentReadsPerIP > c.MaxConcurrentReads,
+		c.MaxConcurrentReadsPerSubnet > c.MaxConcurrentReads,
+		c.MaxConcurrentReadsNoIP > c.MaxConcurrentReads:
+		return errors.New("unicast per-source read limit exceeds the total read limit")
 	case c.HandlerQueuePerPeer > c.HandlerWorkers+c.HandlerQueueSize:
 		return errors.New("unicast per-peer handler limit exceeds the handler capacity")
 	case c.HandlerRunningPerPeer > c.HandlerWorkers,
@@ -168,27 +205,69 @@ func (c UnicastConfig) validate(maxMessageSize int) error {
 	return nil
 }
 
-// UnicastStats reports counters of inbound unicast messages that were not
-// delivered to the callback because a local limit was reached.
+// UnicastStats reports inbound unicast counters and gauges. Counters only
+// grow; gauges are current values. Every field is read from an atomic, so
+// UnicastStats takes no lock and can be polled for metrics at any rate.
+// ReadsActive, IPBuckets and SubnetBuckets come from one snapshot; the other
+// fields are sampled independently and may be a moment apart.
 type UnicastStats struct {
-	// ReadRejected counts streams reset because the read limits were reached.
+	// ReadRejected counts streams reset because a read limit was reached. It
+	// is the sum of the ReadRejected* counters by reason.
 	ReadRejected uint64
+	// ReadRejectedGlobal counts rejections by MaxConcurrentReads.
+	ReadRejectedGlobal uint64
+	// ReadRejectedPeer counts rejections by MaxConcurrentReadsPerPeer.
+	ReadRejectedPeer uint64
+	// ReadRejectedIP counts rejections by MaxConcurrentReadsPerIP.
+	ReadRejectedIP uint64
+	// ReadRejectedSubnet counts rejections by MaxConcurrentReadsPerSubnet.
+	ReadRejectedSubnet uint64
+	// ReadRejectedNoIP counts rejections by MaxConcurrentReadsNoIP.
+	ReadRejectedNoIP uint64
+	// ReadTimeouts counts streams reset because the message was not read
+	// within ReadTimeout.
+	ReadTimeouts uint64
 	// HandlerDropped counts fully read messages dropped because the handler
 	// budget was full or the host was closing.
 	HandlerDropped uint64
+
+	// ReadsActive is the number of inbound streams being read (read slots
+	// in use, all sources).
+	ReadsActive int64
+	// IPBuckets is the number of IP buckets holding a read slot. It is at
+	// most ReadsActive of the same snapshot.
+	IPBuckets int64
+	// SubnetBuckets is the number of subnet buckets holding a read slot. It
+	// is at most ReadsActive of the same snapshot and stays zero while the
+	// subnet limit is disabled.
+	SubnetBuckets int64
+	// HandlerQueued is the number of read messages waiting for a handler
+	// worker.
+	HandlerQueued int64
 }
 
-// UnicastStats returns the inbound unicast drop counters.
+// UnicastStats returns the inbound unicast counters and gauges.
 func (h *Host) UnicastStats() UnicastStats {
-	s := UnicastStats{ReadRejected: h.unicastReadRejected.Load()}
+	r := &h.unicastReads
+	s := UnicastStats{
+		ReadRejectedGlobal: r.rejected[rejectGlobal].Load(),
+		ReadRejectedPeer:   r.rejected[rejectPeer].Load(),
+		ReadRejectedIP:     r.rejected[rejectIP].Load(),
+		ReadRejectedSubnet: r.rejected[rejectSubnet].Load(),
+		ReadRejectedNoIP:   r.rejected[rejectNoIP].Load(),
+		ReadTimeouts:       r.timeouts.Load(),
+	}
+	s.ReadsActive, s.IPBuckets, s.SubnetBuckets = r.readGauges()
+	s.ReadRejected = s.ReadRejectedGlobal + s.ReadRejectedPeer + s.ReadRejectedIP + s.ReadRejectedSubnet + s.ReadRejectedNoIP
 	if h.unicastHandlers != nil {
 		s.HandlerDropped = h.unicastHandlers.dropped.Load()
+		s.HandlerQueued = h.unicastHandlers.queued.Load()
 	}
 	return s
 }
 
 // handleUnicastStream reads one message from an inbound stream and hands it to
-// the handler pool. The read slot is held only while reading.
+// the handler pool. The read slot is held while reading and closing the stream.
 func (h *Host) handleUnicastStream(stream core.Stream, callback HandleUnicast) {
 	remotePeer := stream.Conn().RemotePeer()
 	if h.peerManager != nil && h.peerManager.Blocked(remotePeer) {
@@ -201,21 +280,26 @@ func (h *Host) handleUnicastStream(stream core.Stream, callback HandleUnicast) {
 		_ = stream.Reset()
 		return
 	}
-	releaseSlot, ok := h.acquireUnicastSlot(remotePeer)
-	if !ok {
-		h.unicastReadRejected.Add(1)
-		Logger().Warn("Drop unicast stream due to concurrent read limit.", zap.String("peer", src))
+	remoteAddr := stream.Conn().RemoteMultiaddr()
+	releaseSlot, reject := h.unicastReads.acquire(&h.cfg.Unicast, remotePeer, unicastSourceOf(remoteAddr))
+	if reject != rejectNone {
+		Logger().Warn("Drop unicast stream due to concurrent read limit.",
+			zap.String("peer", src), zap.Stringer("limit", reject))
 		_ = stream.Reset()
 		return
 	}
-	data, ok := h.readUnicastStream(stream)
-	releaseSlot()
+	// The slot is returned when the read ends, also if it panics, and covers
+	// the Close or Reset of the stream.
+	data, ok := func() ([]byte, bool) {
+		defer releaseSlot()
+		return h.readUnicastStream(stream)
+	}()
 	if !ok {
 		return
 	}
 	addr := peer.AddrInfo{
 		ID:    remotePeer,
-		Addrs: []multiaddr.Multiaddr{stream.Conn().RemoteMultiaddr()},
+		Addrs: []multiaddr.Multiaddr{remoteAddr},
 	}
 	if !h.unicastHandlers.submit(remotePeer, len(data), func(ctx context.Context) {
 		// Messages queued before the peer was blocked are not delivered.
@@ -238,6 +322,9 @@ func (h *Host) readUnicastStream(stream core.Stream) ([]byte, bool) {
 	maxMsgSize := effectiveMaxMessageSize(h.cfg.MaxMessageSize)
 	data, err := io.ReadAll(io.LimitReader(stream, int64(maxMsgSize)+1))
 	if err != nil {
+		if isTimeout(err) {
+			h.unicastReads.timeouts.Add(1)
+		}
 		Logger().Error("Error when subscribing a unicast message.", zap.Error(err))
 		_ = stream.Reset()
 		return nil, false
@@ -252,30 +339,11 @@ func (h *Host) readUnicastStream(stream core.Stream) ([]byte, bool) {
 	return data, true
 }
 
-func (h *Host) acquireUnicastSlot(p peer.ID) (func(), bool) {
-	h.unicastMutex.Lock()
-	defer h.unicastMutex.Unlock()
-	if h.activeUnicast >= h.cfg.Unicast.MaxConcurrentReads {
-		return nil, false
-	}
-	if h.activeUnicastByPeer == nil {
-		h.activeUnicastByPeer = make(map[peer.ID]int)
-	}
-	if h.activeUnicastByPeer[p] >= h.cfg.Unicast.MaxConcurrentReadsPerPeer {
-		return nil, false
-	}
-	h.activeUnicast++
-	h.activeUnicastByPeer[p]++
-	return func() {
-		h.unicastMutex.Lock()
-		h.activeUnicast--
-		if n := h.activeUnicastByPeer[p] - 1; n <= 0 {
-			delete(h.activeUnicastByPeer, p)
-		} else {
-			h.activeUnicastByPeer[p] = n
-		}
-		h.unicastMutex.Unlock()
-	}, true
+// isTimeout reports whether err is a deadline error, as returned by a stream
+// whose read deadline passed.
+func isTimeout(err error) bool {
+	var te interface{ Timeout() bool }
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &te) && te.Timeout())
 }
 
 // UnicastPhase identifies the step of Unicast that failed.
@@ -618,6 +686,7 @@ type unicastHandlerPool struct {
 	ready   []*peerHandlerQueue // peers with waiting messages and a free running slot
 
 	dropped atomic.Uint64
+	queued  atomic.Int64 // messages waiting for a worker
 }
 
 func newUnicastHandlerPool(cfg UnicastConfig) *unicastHandlerPool {
@@ -652,6 +721,7 @@ func (p *unicastHandlerPool) submit(from peer.ID, size int, run func(context.Con
 		p.peers[from] = q
 	}
 	q.jobs = append(q.jobs, unicastJob{size: size, run: run})
+	p.queued.Add(1)
 	q.pending++
 	q.bytes += size
 	p.pending++
@@ -680,6 +750,7 @@ func (p *unicastHandlerPool) takeLocked() (*peerHandlerQueue, unicastJob) {
 	job := q.jobs[0]
 	q.jobs[0] = unicastJob{}
 	q.jobs = q.jobs[1:]
+	p.queued.Add(-1)
 	q.running++
 	p.markReadyLocked(q)
 	return q, job
@@ -742,6 +813,7 @@ func (p *unicastHandlerPool) close() {
 	for _, q := range p.peers {
 		for _, job := range q.jobs {
 			p.releaseLocked(q, job)
+			p.queued.Add(-1)
 			p.dropped.Add(1)
 		}
 		q.jobs = nil
