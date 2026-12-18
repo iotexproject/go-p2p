@@ -756,6 +756,15 @@ func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 	return h.peerManager.ConnectedPeers()
 }
 
+// ConnectedPeersOrBootstrap returns the same peers as ConnectedPeers when at
+// least one non-bootstrap, non-blocked peer is connected; otherwise it returns
+// the connected, non-blocked bootstrap peers. Use it where bootnodes are acceptable fallback targets (e.g.
+// block sync of a freshly started node); keep using ConnectedPeers where the
+// result is a peer count or must never include bootnodes.
+func (h *Host) ConnectedPeersOrBootstrap() []core.PeerAddrInfo {
+	return h.peerManager.ConnectedPeersOrBootstrap()
+}
+
 // securityOptions returns the libp2p security options for cfg, together with
 // the offered security protocol IDs in preference order.
 func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {

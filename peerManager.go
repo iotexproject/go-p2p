@@ -383,32 +383,63 @@ func (g *peerConnectionGater) InterceptUpgraded(conn network.Conn) (bool, contro
 	return !g.pm.Blocked(conn.RemotePeer()), 0
 }
 
+// ConnectedPeers returns the connected, non-blocked peers, excluding the
+// bootstrap nodes configured through AddBootstrap.
 func (pm *peerManager) ConnectedPeers() []peer.AddrInfo {
-	ret := make([]core.PeerAddrInfo, 0)
+	peers, _ := pm.splitConnectedPeers(false)
+	return peers
+}
+
+// ConnectedPeersOrBootstrap behaves exactly like ConnectedPeers while at least
+// one non-bootstrap, non-blocked peer is connected. Only when there is none does it return
+// the connected, non-blocked bootstrap nodes instead, so that a node which has
+// not discovered any other peer yet can still use its bootnodes (e.g. to sync
+// blocks). The fallback set comes solely from the locally configured bootstrap
+// list.
+func (pm *peerManager) ConnectedPeersOrBootstrap() []peer.AddrInfo {
+	peers, bootstrap := pm.splitConnectedPeers(true)
+	if len(peers) > 0 {
+		return peers
+	}
+	return bootstrap
+}
+
+// splitConnectedPeers returns the connected, non-blocked peers split into
+// non-bootstrap and bootstrap peers. Bootstrap peers are only collected when
+// withBootstrap is set, so ConnectedPeers does no extra work for them.
+func (pm *peerManager) splitConnectedPeers(withBootstrap bool) (peers, bootstrap []peer.AddrInfo) {
+	peers = make([]core.PeerAddrInfo, 0)
+	bootstrap = make([]core.PeerAddrInfo, 0)
 	conns := pm.host.Network().Conns()
 	// There might be multiple connections for one peerID,
 	// but only a random one is added into the result
-	connSet := make(map[string]bool, len(conns))
+	connSet := make(map[peer.ID]bool, len(conns))
 	pm.mutex.RLock()
 	defer pm.mutex.RUnlock()
 	for _, conn := range conns {
 		remoteID := conn.RemotePeer()
-		if connSet[remoteID.String()] {
+		if connSet[remoteID] {
 			continue
 		}
 		if pm.blocked(remoteID) {
 			continue
 		}
-		if pm.bootstrap[remoteID] {
+		isBootstrap := pm.bootstrap[remoteID]
+		if isBootstrap && !withBootstrap {
 			continue
 		}
-		ret = append(ret, peer.AddrInfo{
+		info := peer.AddrInfo{
 			ID:    remoteID,
 			Addrs: []multiaddr.Multiaddr{conn.RemoteMultiaddr()},
-		})
-		connSet[remoteID.String()] = true
+		}
+		if isBootstrap {
+			bootstrap = append(bootstrap, info)
+		} else {
+			peers = append(peers, info)
+		}
+		connSet[remoteID] = true
 	}
-	return ret
+	return peers, bootstrap
 }
 
 // skip connecting when 80% peers are connected
