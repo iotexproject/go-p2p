@@ -86,6 +86,15 @@ type (
 		// hybrid key exchange between upgraded peers without allowing fallback
 		// to /noise.
 		DisableNoise bool `yaml:"disableNoise"`
+		// RequirePQKeyExchange restricts the /tls/1.0.0 key exchange to the
+		// X25519MLKEM768 hybrid group, inbound and outbound. Every other group
+		// is refused, so a peer that only offers classical groups (X25519,
+		// P-256, ...) cannot downgrade it; such peers fail at the TLS hello,
+		// before certificates are exchanged. Go's TLS already prefers
+		// X25519MLKEM768; this only removes the fallback. Requires SecureIO and
+		// DisableNoise, and a crypto/tls with X25519MLKEM768 enabled (not
+		// GODEBUG=tlsmlkem=0); otherwise NewHost fails.
+		RequirePQKeyExchange bool `yaml:"requirePQKeyExchange"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -308,6 +317,16 @@ func DisableNoise() Option {
 	}
 }
 
+// RequirePQKeyExchange only accepts TLS connections keyed with X25519MLKEM768.
+// See Config.RequirePQKeyExchange. It must be combined with SecureIO and
+// DisableNoise.
+func RequirePQKeyExchange() Option {
+	return func(cfg *Config) error {
+		cfg.RequirePQKeyExchange = true
+		return nil
+	}
+}
+
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
 	host            core.Host
@@ -359,6 +378,11 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	securityOpts, securityIDs, err := securityOptions(&cfg)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.RequirePQKeyExchange {
+		if err := checkPQKeyExchangeAvailable(ctx); err != nil {
+			return nil, err
+		}
 	}
 	ip, err := EnsureIPv4(cfg.HostName)
 	if err != nil {
@@ -538,7 +562,8 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		zap.Strings("address", addrs),
 		zap.Bool("secureIO", myHost.cfg.SecureIO),
 		zap.Bool("gossip", myHost.cfg.Gossip),
-		zap.Any("security", securityIDs))
+		zap.Any("security", securityIDs),
+		zap.Bool("requirePQKeyExchange", myHost.cfg.RequirePQKeyExchange))
 	return &myHost, nil
 }
 
@@ -759,6 +784,16 @@ func (h *Host) ConnectedPeers() []core.PeerAddrInfo {
 // securityOptions returns the libp2p security options for cfg, together with
 // the offered security protocol IDs in preference order.
 func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {
+	if cfg.RequirePQKeyExchange {
+		// Every security protocol on offer must pin the key exchange, so
+		// /noise (classical X25519) and insecure mode are refused here rather
+		// than silently left open.
+		if !cfg.SecureIO || !cfg.DisableNoise {
+			return nil, nil, errors.New("RequirePQKeyExchange requires SecureIO and DisableNoise to be enabled")
+		}
+		return []libp2p.Option{libp2p.Security(libp2ptls.ID, newPQTLSTransport)},
+			[]protocol.ID{libp2ptls.ID}, nil
+	}
 	if !cfg.SecureIO {
 		if cfg.DisableNoise {
 			return nil, nil, errors.New("DisableNoise requires SecureIO to be enabled")
