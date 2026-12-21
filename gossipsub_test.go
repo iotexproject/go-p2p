@@ -3,7 +3,9 @@ package p2p
 import (
 	"context"
 	"math"
+	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,21 +165,96 @@ func TestGossipSubParamsAcceptedByLibp2p(t *testing.T) {
 	}
 }
 
-// The defaults come from writable package variables of go-libp2p-pubsub; a
-// HistoryGossip above HistoryLength there must be an error, not a panic in
-// the message cache constructor.
+// The history defaults are writable package variables of go-libp2p-pubsub.
+// In GossipSub mode, invalid effective history is an error, not a panic, with
+// or without overrides; without overrides still no option is passed.
 func TestGossipSubParamsHistory(t *testing.T) {
+	savedLen, savedGossip := pubsub.GossipSubHistoryLength, pubsub.GossipSubHistoryGossip
+	defer func() { pubsub.GossipSubHistoryLength, pubsub.GossipSubHistoryGossip = savedLen, savedGossip }()
+	for _, tc := range []struct {
+		length, gossip int
+		errMsg         string
+	}{
+		{5, 6, "HistoryGossip=6 must not exceed HistoryLength=5"},
+		{0, 0, "HistoryLength=0 must be positive"},
+		{-1, 0, "HistoryLength=-1 must be positive"},
+		{5, -1, "HistoryGossip=-1 must not be negative"},
+	} {
+		t.Run(tc.errMsg, func(t *testing.T) {
+			r := require.New(t)
+			pubsub.GossipSubHistoryLength, pubsub.GossipSubHistoryGossip = tc.length, tc.gossip
+			p := GossipSubParams{D: intp(6)}
+			r.ErrorContains(p.Validate(), tc.errMsg)
+			for _, opts := range [][]Option{
+				{Gossip(), WithGossipSubParams(p)},
+				{Gossip()}, // no overrides
+			} {
+				var (
+					h   *Host
+					err error
+				)
+				r.NotPanics(func() {
+					h, err = NewHost(context.Background(), append([]Option{Port(0), SecureIO()}, opts...)...)
+				})
+				r.ErrorContains(err, tc.errMsg)
+				r.Nil(h)
+			}
+			// floodsub has no message cache: not checked
+			h, err := NewHost(context.Background(), Port(0), SecureIO())
+			r.NoError(err)
+			r.NoError(h.Close())
+		})
+	}
+	pubsub.GossipSubHistoryLength, pubsub.GossipSubHistoryGossip = savedLen, savedGossip
+	// valid defaults, no overrides: no option
+	opts, err := gossipSubOptions(applyOpts(t, Gossip()))
+	require.NoError(t, err)
+	require.Empty(t, opts)
+}
+
+// Concurrent and repeated Close calls run the shutdown once and all return
+// its result.
+func TestHostConcurrentClose(t *testing.T) {
 	r := require.New(t)
-	saved := pubsub.GossipSubHistoryGossip
-	pubsub.GossipSubHistoryGossip = pubsub.GossipSubHistoryLength + 1
-	defer func() { pubsub.GossipSubHistoryGossip = saved }()
-	p := GossipSubParams{D: intp(6)}
-	r.ErrorContains(p.Validate(), "HistoryGossip=6 must not exceed HistoryLength=5")
-	var err error
-	r.NotPanics(func() {
-		_, err = NewHost(context.Background(), Port(0), SecureIO(), Gossip(), WithGossipSubParams(p))
-	})
-	r.ErrorContains(err, "HistoryGossip=6 must not exceed HistoryLength=5")
+	h, err := NewHost(context.Background(), Port(0), SecureIO(), Gossip())
+	r.NoError(err)
+	r.NoError(h.AddBroadcastPubSub(context.Background(), "t", nil, func(context.Context, peer.ID, []byte) error { return nil }))
+	const n = 16
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- h.Close()
+		}()
+	}
+	r.NotPanics(wg.Wait)
+	close(errs)
+	for err := range errs {
+		r.NoError(err)
+	}
+	r.NoError(h.Close())
+}
+
+// A NewHost that fails after the libp2p host is listening releases the
+// listener (and the DHT) instead of leaking them.
+func TestNewHostFailureReleasesListener(t *testing.T) {
+	r := require.New(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	r.NoError(err)
+	port := l.Addr().(*net.TCPAddr).Port
+	r.NoError(l.Close())
+	for i := 0; i < 3; i++ {
+		// lru.New rejects a zero size, after the host and the DHT started
+		h, err := NewHost(context.Background(), HostName("127.0.0.1"), Port(port), SecureIO(), Gossip(),
+			func(cfg *Config) error { cfg.RateLimiterLRUSize = 0; return nil })
+		r.Error(err)
+		r.Nil(h)
+		l, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		r.NoError(err, "port still bound after a failed NewHost")
+		r.NoError(l.Close())
+	}
 }
 
 // Close stops the router even when the caller's context lives on.
