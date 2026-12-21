@@ -27,6 +27,8 @@ type bwTracer struct {
 	duplicates  atomic.Int64 // full copies received again
 	ihaveIDsOut atomic.Int64 // message IDs advertised in IHAVE
 	iwantIDsOut atomic.Int64 // message IDs requested with IWANT
+	// messages dropped because the subscriber was not reading fast enough
+	undeliverable atomic.Int64
 
 	mu       sync.Mutex
 	mesh     map[peer.ID]struct{} // current mesh of the (single) topic
@@ -87,7 +89,7 @@ func (*bwTracer) RejectMessage(*pubsub.Message, string)    {}
 func (*bwTracer) ThrottlePeer(peer.ID)                     {}
 func (*bwTracer) RecvRPC(*pubsub.RPC)                      {}
 func (*bwTracer) DropRPC(*pubsub.RPC, peer.ID)             {}
-func (*bwTracer) UndeliverableMessage(msg *pubsub.Message) {}
+func (t *bwTracer) UndeliverableMessage(*pubsub.Message)   { t.undeliverable.Add(1) }
 
 type bwNode struct {
 	host     host.Host
@@ -137,7 +139,9 @@ func startGossipNodes(t *testing.T, ctx context.Context, params GossipSubParams,
 		r.NoError(err)
 		top, err := ps.Join("bw")
 		r.NoError(err)
-		sub, err := top.Subscribe()
+		// a round publishes ~n*votesPerRound messages at once, more than the
+		// default 32-message subscription buffer
+		sub, err := top.Subscribe(pubsub.WithBufferSize(4096))
 		r.NoError(err)
 		nd := &bwNode{host: h, bwc: bwc, trace: tr, topic: top, sub: sub}
 		nodes[i] = nd
@@ -283,6 +287,9 @@ func runGossipSubBandwidth(t *testing.T, params GossipSubParams, n, dials int, w
 	elapsed := time.Since(start).Seconds()
 	after := take()
 	r.Zero(pubErrs.Load(), "publish errors")
+	for i, nd := range nodes {
+		r.Zero(nd.trace.undeliverable.Load(), "node %d undeliverable", i)
+	}
 	// every node, publisher included, received every message exactly once
 	for i := range nodes {
 		r.Equal(msgs, after[i].recv-before[i].recv, "node %d deliveries", i)
