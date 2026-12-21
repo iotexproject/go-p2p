@@ -95,6 +95,9 @@ type (
 		// DisableNoise, and a crypto/tls with X25519MLKEM768 enabled (not
 		// GODEBUG=tlsmlkem=0); otherwise NewHost fails.
 		RequirePQKeyExchange bool `yaml:"requirePQKeyExchange"`
+		// GossipSub overrides GossipSub router parameters. Unset fields keep
+		// the go-libp2p-pubsub defaults. Requires Gossip.
+		GossipSub GossipSubParams `yaml:"gossipSub"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -384,6 +387,11 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 			return nil, err
 		}
 	}
+	// Checked before any listener is opened.
+	gossipSubOpts, err := gossipSubOptions(&cfg)
+	if err != nil {
+		return nil, err
+	}
 	ip, err := EnsureIPv4(cfg.HostName)
 	if err != nil {
 		return nil, err
@@ -546,10 +554,11 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		unicastLimiter: unicastLimiters,
 		peerManager:    pm,
 	}
-	myHost.pubsub, err = newPubSub(ctx, host,
+	myHost.pubsub, err = newPubSub(ctx, host, append([]pubsub.Option{
 		pubsub.WithBlacklist(blacklist),
 		pubsub.WithMaxMessageSize(cfg.MaxMessageSize),
-		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)))
+		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)),
+	}, gossipSubOpts...)...)
 	if err != nil {
 		return nil, err
 	}
