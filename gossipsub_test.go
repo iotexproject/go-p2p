@@ -1,0 +1,215 @@
+package p2p
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/stretchr/testify/require"
+)
+
+func intp(v int) *int                     { return &v }
+func durp(v time.Duration) *time.Duration { return &v }
+func gossipCfg(p GossipSubParams) *Config {
+	cfg := DefaultConfig
+	cfg.Gossip = true
+	cfg.GossipSub = p
+	return &cfg
+}
+func applyOpts(t *testing.T, opts ...Option) *Config {
+	cfg := DefaultConfig
+	for _, o := range opts {
+		require.NoError(t, o(&cfg))
+	}
+	return &cfg
+}
+
+// With nothing set, the router must be created exactly as before: no
+// GossipSub option at all, so it keeps pubsub.DefaultGossipSubParams().
+func TestGossipSubParamsDefaultUnchanged(t *testing.T) {
+	r := require.New(t)
+	r.False(DefaultConfig.GossipSub.IsSet())
+
+	for _, cfg := range []*Config{
+		applyOpts(t, Gossip()),
+		applyOpts(t, Gossip(), WithGossipSubParams(GossipSubParams{})),
+		applyOpts(t), // floodsub
+	} {
+		opts, err := gossipSubOptions(cfg)
+		r.NoError(err)
+		r.Empty(opts)
+	}
+
+	rp, err := GossipSubParams{}.routerParams()
+	r.NoError(err)
+	r.Equal(pubsub.DefaultGossipSubParams(), rp)
+	// The values in effect today, for the record.
+	r.Equal(6, rp.D)
+	r.Equal(5, rp.Dlo)
+	r.Equal(12, rp.Dhi)
+	r.Equal(2, rp.Dout)
+	r.Equal(6, rp.Dlazy)
+	r.Equal(time.Second, rp.HeartbeatInterval)
+}
+
+// Only the fields that are set change; every other router parameter keeps
+// its default.
+func TestGossipSubParamsOverrideOnlySetFields(t *testing.T) {
+	r := require.New(t)
+	rp, err := GossipSubParams{D: intp(6), Dlo: intp(4), Dhi: intp(8)}.routerParams()
+	r.NoError(err)
+	want := pubsub.DefaultGossipSubParams()
+	want.D, want.Dlo, want.Dhi = 6, 4, 8
+	r.Equal(want, rp)
+
+	rp, err = GossipSubParams{Dlazy: intp(3), HeartbeatInterval: durp(700 * time.Millisecond)}.routerParams()
+	r.NoError(err)
+	want = pubsub.DefaultGossipSubParams()
+	want.Dlazy, want.HeartbeatInterval = 3, 700*time.Millisecond
+	r.Equal(want, rp)
+
+	// Dout and Dlazy may be zero when set explicitly.
+	_, err = GossipSubParams{D: intp(2), Dlo: intp(1), Dhi: intp(4), Dout: intp(0), Dlazy: intp(0)}.routerParams()
+	r.NoError(err)
+
+	opts, err := gossipSubOptions(gossipCfg(GossipSubParams{D: intp(6), Dlo: intp(4), Dhi: intp(8)}))
+	r.NoError(err)
+	r.Len(opts, 1)
+}
+
+func TestWithGossipSubParamsMerges(t *testing.T) {
+	r := require.New(t)
+	d := 7
+	src := GossipSubParams{D: &d, Dhi: intp(9)}
+	cfg := applyOpts(t, Gossip(),
+		WithGossipSubParams(src),
+		WithGossipSubParams(GossipSubParams{Dhi: intp(10), Dlazy: intp(4)}),
+	)
+	// the option copies values: later changes to the caller's variables do not leak in
+	d = 100
+	r.Equal(7, *cfg.GossipSub.D)
+	r.Equal(10, *cfg.GossipSub.Dhi)
+	r.Equal(4, *cfg.GossipSub.Dlazy)
+	r.Nil(cfg.GossipSub.Dlo)
+	r.Nil(cfg.GossipSub.HeartbeatInterval)
+}
+
+func TestGossipSubParamsInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params GossipSubParams
+		errMsg string
+	}{
+		{"D zero", GossipSubParams{D: intp(0)}, "D=0 must be positive"},
+		{"D zero with whole mesh zero", GossipSubParams{D: intp(0), Dlo: intp(0), Dhi: intp(0), Dout: intp(0)}, "D=0 must be positive"},
+		{"D negative", GossipSubParams{D: intp(-1)}, "D=-1 must not be negative"},
+		{"Dlo negative", GossipSubParams{Dlo: intp(-3)}, "Dlo=-3 must not be negative"},
+		{"Dhi negative", GossipSubParams{Dhi: intp(-1)}, "Dhi=-1 must not be negative"},
+		{"Dout negative", GossipSubParams{Dout: intp(-1)}, "Dout=-1 must not be negative"},
+		{"Dlazy negative", GossipSubParams{Dlazy: intp(-1)}, "Dlazy=-1 must not be negative"},
+		{"Dlo above D", GossipSubParams{D: intp(6), Dlo: intp(7), Dhi: intp(8)}, "Dlo=7 must not exceed D=6"},
+		{"Dlo above default D", GossipSubParams{Dlo: intp(7)}, "Dlo=7 must not exceed D=6"},
+		{"D above Dhi", GossipSubParams{D: intp(9), Dlo: intp(4), Dhi: intp(8)}, "D=9 must not exceed Dhi=8"},
+		{"D above default Dhi", GossipSubParams{D: intp(13)}, "D=13 must not exceed Dhi=12"},
+		{"Dhi below Dscore", GossipSubParams{D: intp(3), Dlo: intp(2), Dhi: intp(3), Dout: intp(1)}, "Dhi=3 must be at least Dscore=4"},
+		{"Dout equals Dlo", GossipSubParams{D: intp(8), Dlo: intp(3), Dhi: intp(10), Dout: intp(3)}, "Dout=3 must be less than Dlo=3"},
+		{"Dout equals D/2", GossipSubParams{D: intp(4), Dlo: intp(4), Dhi: intp(8)}, "Dout=2 must be less than D/2=2"},
+		{"Dout above D/2", GossipSubParams{Dout: intp(4)}, "Dout=4 must be less than D/2=3"},
+		{"heartbeat zero", GossipSubParams{HeartbeatInterval: durp(0)}, "HeartbeatInterval=0s must be positive"},
+		{"heartbeat negative", GossipSubParams{HeartbeatInterval: durp(-time.Second)}, "HeartbeatInterval=-1s must be positive"},
+		{"huge D", GossipSubParams{D: intp(math.MaxInt)}, "must not exceed Dhi=12"},
+		{"huge Dout", GossipSubParams{Dout: intp(math.MaxInt)}, "must be less than Dlo=5"},
+		{"min D", GossipSubParams{D: intp(math.MinInt)}, "must not be negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			err := tc.params.Validate()
+			r.ErrorContains(err, tc.errMsg)
+			_, err = gossipSubOptions(gossipCfg(tc.params))
+			r.ErrorContains(err, tc.errMsg)
+			// NewHost fails cleanly, before opening a listener
+			var h *Host
+			r.NotPanics(func() {
+				h, err = NewHost(context.Background(), Port(0), Gossip(), WithGossipSubParams(tc.params))
+			})
+			r.ErrorContains(err, tc.errMsg)
+			r.Nil(h)
+		})
+	}
+}
+
+// Anything our validation accepts, go-libp2p-pubsub accepts too.
+func TestGossipSubParamsAcceptedByLibp2p(t *testing.T) {
+	for _, p := range []GossipSubParams{
+		{},
+		{D: intp(6), Dlo: intp(4), Dhi: intp(8)},
+		{D: intp(2), Dlo: intp(1), Dhi: intp(4), Dout: intp(0)},
+		{D: intp(32), Dlo: intp(24), Dhi: intp(32), Dlazy: intp(32)},
+		{HeartbeatInterval: durp(time.Nanosecond)},
+		{D: intp(math.MaxInt), Dlo: intp(math.MaxInt), Dhi: intp(math.MaxInt)},
+	} {
+		rp, err := p.routerParams()
+		require.NoError(t, err)
+		h, err := NewHost(context.Background(), Port(0), SecureIO(), Gossip(), WithGossipSubParams(p))
+		require.NoError(t, err, "%+v", rp)
+		require.NoError(t, h.Close())
+	}
+}
+
+func TestGossipSubParamsRequireGossip(t *testing.T) {
+	r := require.New(t)
+	_, err := gossipSubOptions(applyOpts(t, WithGossipSubParams(GossipSubParams{D: intp(6)})))
+	r.ErrorContains(err, "gossip is disabled")
+	h, err := NewHost(context.Background(), Port(0), WithGossipSubParams(GossipSubParams{D: intp(6)}))
+	r.ErrorContains(err, "gossip is disabled")
+	r.Nil(h)
+}
+
+// Hosts with tuned parameters still deliver broadcasts.
+func TestGossipSubTunedBroadcast(t *testing.T) {
+	r := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const n = 8
+	tuned := GossipSubParams{D: intp(4), Dlo: intp(3), Dhi: intp(6), Dout: intp(1), Dlazy: intp(3), HeartbeatInterval: durp(200 * time.Millisecond)}
+	var received atomic.Int32
+	hosts := make([]*Host, n)
+	for i := range hosts {
+		h, err := NewHost(ctx, Port(0), SecureIO(), Gossip(), MasterKey("tuned-"+strconv.Itoa(i)), WithGossipSubParams(tuned))
+		r.NoError(err)
+		r.NoError(h.AddBroadcastPubSub(ctx, "tuned", nil, func(context.Context, peer.ID, []byte) error {
+			received.Add(1)
+			return nil
+		}))
+		hosts[i] = h
+	}
+	defer func() {
+		for _, h := range hosts {
+			r.NoError(h.Close())
+		}
+	}()
+	for i := 1; i < n; i++ {
+		r.NoError(hosts[i].Connect(ctx, hosts[i-1].Info()))
+		r.NoError(hosts[i].Connect(ctx, hosts[0].Info()))
+	}
+	// wait for the mesh to form
+	r.NoError(waitUntil(100*time.Millisecond, 10*time.Second, func() bool {
+		for _, h := range hosts {
+			if len(h.pubsub.ListPeers("tuned")) == 0 {
+				return false
+			}
+		}
+		return true
+	}))
+	time.Sleep(time.Second)
+	r.NoError(hosts[n-1].Broadcast(ctx, "tuned", []byte("hello")))
+	// every host, the publisher included, delivers the message once
+	r.NoError(waitUntil(100*time.Millisecond, 10*time.Second, func() bool {
+		return received.Load() == n
+	}))
+}
