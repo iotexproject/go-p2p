@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -325,6 +326,8 @@ type Host struct {
 	blacklist       *LRUBlacklist
 	subs            map[string]*pubsub.Subscription
 	close           chan interface{}
+	closeOnce       sync.Once
+	closeErr        error
 	ctx             context.Context
 	peersLimiters   *lru.Cache
 	unicastLimiter  *lru.Cache
@@ -486,7 +489,30 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	kad, err := dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
+	// From here on the libp2p host listens. Undo what has been started if a
+	// later step fails.
+	var (
+		kad          *dht.IpfsDHT
+		pubsubCancel context.CancelFunc
+		started      bool
+	)
+	defer func() {
+		if started {
+			return
+		}
+		if pubsubCancel != nil {
+			pubsubCancel()
+		}
+		if kad != nil {
+			if err := kad.Close(); err != nil {
+				Logger().Warn("failed to close DHT after a failed start", zap.Error(err))
+			}
+		}
+		if err := host.Close(); err != nil {
+			Logger().Warn("failed to close libp2p host after a failed start", zap.Error(err))
+		}
+	}()
+	kad, err = dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
 	if err != nil {
 		return nil, err
 	}
@@ -534,7 +560,8 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	}
 	// The router gets its own context so that Close stops it even when the
 	// caller's context lives on.
-	pubsubCtx, pubsubCancel := context.WithCancel(ctx)
+	var pubsubCtx context.Context
+	pubsubCtx, pubsubCancel = context.WithCancel(ctx)
 	myHost.pubsubCancel = pubsubCancel
 	myHost.pubsub, err = newPubSub(pubsubCtx, host, append([]pubsub.Option{
 		pubsub.WithBlacklist(blacklist),
@@ -542,7 +569,6 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)),
 	}, gossipSubOpts...)...)
 	if err != nil {
-		pubsubCancel()
 		return nil, err
 	}
 	myHost.unicastHandlers = newUnicastHandlerPool(cfg.Unicast)
@@ -555,6 +581,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		zap.Bool("secureIO", myHost.cfg.SecureIO),
 		zap.Bool("gossip", myHost.cfg.Gossip),
 		zap.Any("security", securityIDs))
+	started = true
 	return &myHost, nil
 }
 
@@ -793,25 +820,30 @@ func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {
 		[]protocol.ID{libp2ptls.ID, noise.ID}, nil
 }
 
-// Close closes the host
+// Close closes the host. The shutdown runs once: every step is attempted
+// even if an earlier one fails, and every call returns the joined errors.
 func (h *Host) Close() error {
-	if h.unicastHandlers != nil {
-		h.unicastHandlers.close()
-	}
-	for _, sub := range h.subs {
-		sub.Cancel()
-	}
-	if h.pubsubCancel != nil {
-		h.pubsubCancel()
-	}
-	if err := h.kad.Close(); err != nil {
-		return err
-	}
-	if err := h.host.Close(); err != nil {
-		return err
-	}
-	close(h.close)
-	return nil
+	h.closeOnce.Do(func() {
+		if h.unicastHandlers != nil {
+			h.unicastHandlers.close()
+		}
+		for _, sub := range h.subs {
+			sub.Cancel()
+		}
+		if h.pubsubCancel != nil {
+			h.pubsubCancel()
+		}
+		var errs []error
+		if err := h.kad.Close(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to close DHT"))
+		}
+		if err := h.host.Close(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to close libp2p host"))
+		}
+		close(h.close)
+		h.closeErr = stderrors.Join(errs...)
+	})
+	return h.closeErr
 }
 
 func (h *Host) allowUnicast(src string) bool {

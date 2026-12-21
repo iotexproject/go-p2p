@@ -116,11 +116,11 @@ func (p GossipSubParams) routerParams() (pubsub.GossipSubParams, error) {
 	// go-libp2p-pubsub v0.18.0, applied to the resulting parameters (the
 	// defaults come from exported, writable package variables), except its
 	// exemption for D=Dlo=Dhi=Dout=0 (a bootstrapper that keeps no mesh): a
-	// host that joins topics needs a mesh. An invalid HistoryGossip would
-	// otherwise panic in the message cache constructor.
+	// host that joins topics needs a mesh.
+	if err := checkGossipSubHistory(rp); err != nil {
+		return rp, err
+	}
 	switch {
-	case rp.HistoryGossip > rp.HistoryLength:
-		return rp, errors.Errorf("gossipsub HistoryGossip=%d must not exceed HistoryLength=%d", rp.HistoryGossip, rp.HistoryLength)
 	case rp.D <= 0:
 		return rp, errors.Errorf("gossipsub D=%d must be positive", rp.D)
 	case rp.Dlo > rp.D:
@@ -137,15 +137,36 @@ func (p GossipSubParams) routerParams() (pubsub.GossipSubParams, error) {
 	return rp, nil
 }
 
+// checkGossipSubHistory checks the message cache parameters. History is not
+// configurable here, but its defaults are exported, writable variables of
+// go-libp2p-pubsub. HistoryGossip above HistoryLength panics the message cache
+// constructor; a zero HistoryLength or a negative HistoryGossip can panic
+// when the cache is shifted or gossip is emitted.
+func checkGossipSubHistory(rp pubsub.GossipSubParams) error {
+	switch {
+	case rp.HistoryLength <= 0:
+		return errors.Errorf("gossipsub HistoryLength=%d must be positive", rp.HistoryLength)
+	case rp.HistoryGossip < 0:
+		return errors.Errorf("gossipsub HistoryGossip=%d must not be negative", rp.HistoryGossip)
+	case rp.HistoryGossip > rp.HistoryLength:
+		return errors.Errorf("gossipsub HistoryGossip=%d must not exceed HistoryLength=%d", rp.HistoryGossip, rp.HistoryLength)
+	}
+	return nil
+}
+
 // gossipSubOptions returns the pubsub options that apply cfg.GossipSub. It
 // returns no option when nothing is overridden, so the router keeps exactly
-// the parameters it was created with.
+// the parameters it was created with; in GossipSub mode the history of those
+// parameters is still checked.
 func gossipSubOptions(cfg *Config) ([]pubsub.Option, error) {
-	if !cfg.GossipSub.IsSet() {
+	if !cfg.Gossip {
+		if cfg.GossipSub.IsSet() {
+			return nil, errors.New("gossipsub parameters are set but gossip is disabled")
+		}
 		return nil, nil
 	}
-	if !cfg.Gossip {
-		return nil, errors.New("gossipsub parameters are set but gossip is disabled")
+	if !cfg.GossipSub.IsSet() {
+		return nil, checkGossipSubHistory(pubsub.DefaultGossipSubParams())
 	}
 	rp, err := cfg.GossipSub.routerParams()
 	if err != nil {
