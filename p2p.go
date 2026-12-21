@@ -332,12 +332,14 @@ func RequirePQKeyExchange() Option {
 
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
-	host            core.Host
-	cfg             Config
-	topics          map[string]bool
-	kad             *dht.IpfsDHT
-	kadKey          cid.Cid
-	pubsub          *pubsub.PubSub
+	host   core.Host
+	cfg    Config
+	topics map[string]bool
+	kad    *dht.IpfsDHT
+	kadKey cid.Cid
+	pubsub *pubsub.PubSub
+	// pubsubCancel stops the pubsub router (event loop and heartbeat).
+	pubsubCancel    context.CancelFunc
 	pubs            map[string]*pubsub.Topic
 	blacklist       *LRUBlacklist
 	subs            map[string]*pubsub.Subscription
@@ -554,12 +556,17 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		unicastLimiter: unicastLimiters,
 		peerManager:    pm,
 	}
-	myHost.pubsub, err = newPubSub(ctx, host, append([]pubsub.Option{
+	// The router gets its own context so that Close stops it even when the
+	// caller's context lives on.
+	pubsubCtx, pubsubCancel := context.WithCancel(ctx)
+	myHost.pubsubCancel = pubsubCancel
+	myHost.pubsub, err = newPubSub(pubsubCtx, host, append([]pubsub.Option{
 		pubsub.WithBlacklist(blacklist),
 		pubsub.WithMaxMessageSize(cfg.MaxMessageSize),
 		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)),
 	}, gossipSubOpts...)...)
 	if err != nil {
+		pubsubCancel()
 		return nil, err
 	}
 	myHost.unicastHandlers = newUnicastHandlerPool(cfg.Unicast)
@@ -837,6 +844,9 @@ func (h *Host) Close() error {
 	}
 	for _, sub := range h.subs {
 		sub.Cancel()
+	}
+	if h.pubsubCancel != nil {
+		h.pubsubCancel()
 	}
 	if err := h.kad.Close(); err != nil {
 		return err

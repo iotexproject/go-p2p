@@ -7,6 +7,14 @@ import (
 	"github.com/pkg/errors"
 )
 
+// MinGossipSubHeartbeatInterval is the shortest HeartbeatInterval accepted.
+// The heartbeat runs on the pubsub event loop that also handles every RPC and
+// walks every topic and peer; each run also resets the per-peer IHAVE and
+// IDONTWANT quotas. Below 100ms (10x the default rate) it would compete with
+// message handling and multiply what each peer may send. Callers should
+// apply their own, tighter policy on top.
+const MinGossipSubHeartbeatInterval = 100 * time.Millisecond
+
 // GossipSubParams overrides a subset of the GossipSub router parameters. A nil
 // field keeps the value from pubsub.DefaultGossipSubParams(), which is what
 // every host used before this type existed. Only the mesh degree and the
@@ -48,8 +56,8 @@ func (p GossipSubParams) IsSet() bool {
 // Validate checks the parameters that result from applying p to the defaults.
 // It enforces the constraints that go-libp2p-pubsub checks when the router is
 // created, so that NewHost returns them as an error, plus the ones it does not
-// check: a positive heartbeat (a zero or negative one panics the heartbeat
-// goroutine) and non-negative degrees.
+// check: a heartbeat of at least MinGossipSubHeartbeatInterval (a zero or
+// negative one panics the heartbeat goroutine) and non-negative degrees.
 func (p GossipSubParams) Validate() error {
 	_, err := p.routerParams()
 	return err
@@ -99,16 +107,20 @@ func (p GossipSubParams) routerParams() (pubsub.GossipSubParams, error) {
 		*f.dst = *f.src
 	}
 	if p.HeartbeatInterval != nil {
-		if *p.HeartbeatInterval <= 0 {
-			return rp, errors.Errorf("gossipsub HeartbeatInterval=%s must be positive", *p.HeartbeatInterval)
+		if *p.HeartbeatInterval < MinGossipSubHeartbeatInterval {
+			return rp, errors.Errorf("gossipsub HeartbeatInterval=%s must be at least %s", *p.HeartbeatInterval, MinGossipSubHeartbeatInterval)
 		}
 		rp.HeartbeatInterval = *p.HeartbeatInterval
 	}
-	// The checks below mirror GossipSubParams.validate in
-	// go-libp2p-pubsub v0.18.0, except that its exemption for D=Dlo=Dhi=Dout=0
-	// (a bootstrapper that keeps no mesh) is not offered: a host that joins
-	// topics needs a mesh.
+	// The checks below cover every rule of GossipSubParams.validate in
+	// go-libp2p-pubsub v0.18.0, applied to the resulting parameters (the
+	// defaults come from exported, writable package variables), except its
+	// exemption for D=Dlo=Dhi=Dout=0 (a bootstrapper that keeps no mesh): a
+	// host that joins topics needs a mesh. An invalid HistoryGossip would
+	// otherwise panic in the message cache constructor.
 	switch {
+	case rp.HistoryGossip > rp.HistoryLength:
+		return rp, errors.Errorf("gossipsub HistoryGossip=%d must not exceed HistoryLength=%d", rp.HistoryGossip, rp.HistoryLength)
 	case rp.D <= 0:
 		return rp, errors.Errorf("gossipsub D=%d must be positive", rp.D)
 	case rp.Dlo > rp.D:
