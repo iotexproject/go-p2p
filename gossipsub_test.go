@@ -120,8 +120,10 @@ func TestGossipSubParamsInvalid(t *testing.T) {
 		{"Dout equals Dlo", GossipSubParams{D: intp(8), Dlo: intp(3), Dhi: intp(10), Dout: intp(3)}, "Dout=3 must be less than Dlo=3"},
 		{"Dout equals D/2", GossipSubParams{D: intp(4), Dlo: intp(4), Dhi: intp(8)}, "Dout=2 must be less than D/2=2"},
 		{"Dout above D/2", GossipSubParams{Dout: intp(4)}, "Dout=4 must be less than D/2=3"},
-		{"heartbeat zero", GossipSubParams{HeartbeatInterval: durp(0)}, "HeartbeatInterval=0s must be positive"},
-		{"heartbeat negative", GossipSubParams{HeartbeatInterval: durp(-time.Second)}, "HeartbeatInterval=-1s must be positive"},
+		{"heartbeat zero", GossipSubParams{HeartbeatInterval: durp(0)}, "HeartbeatInterval=0s must be at least 100ms"},
+		{"heartbeat negative", GossipSubParams{HeartbeatInterval: durp(-time.Second)}, "HeartbeatInterval=-1s must be at least 100ms"},
+		{"heartbeat 1ns", GossipSubParams{HeartbeatInterval: durp(time.Nanosecond)}, "HeartbeatInterval=1ns must be at least 100ms"},
+		{"heartbeat below floor", GossipSubParams{HeartbeatInterval: durp(99 * time.Millisecond)}, "HeartbeatInterval=99ms must be at least 100ms"},
 		{"huge D", GossipSubParams{D: intp(math.MaxInt)}, "must not exceed Dhi=12"},
 		{"huge Dout", GossipSubParams{Dout: intp(math.MaxInt)}, "must be less than Dlo=5"},
 		{"min D", GossipSubParams{D: intp(math.MinInt)}, "must not be negative"},
@@ -150,7 +152,7 @@ func TestGossipSubParamsAcceptedByLibp2p(t *testing.T) {
 		{D: intp(6), Dlo: intp(4), Dhi: intp(8)},
 		{D: intp(2), Dlo: intp(1), Dhi: intp(4), Dout: intp(0)},
 		{D: intp(32), Dlo: intp(24), Dhi: intp(32), Dlazy: intp(32)},
-		{HeartbeatInterval: durp(time.Nanosecond)},
+		{HeartbeatInterval: durp(MinGossipSubHeartbeatInterval)},
 		{D: intp(math.MaxInt), Dlo: intp(math.MaxInt), Dhi: intp(math.MaxInt)},
 	} {
 		rp, err := p.routerParams()
@@ -158,6 +160,44 @@ func TestGossipSubParamsAcceptedByLibp2p(t *testing.T) {
 		h, err := NewHost(context.Background(), Port(0), SecureIO(), Gossip(), WithGossipSubParams(p))
 		require.NoError(t, err, "%+v", rp)
 		require.NoError(t, h.Close())
+	}
+}
+
+// The defaults come from writable package variables of go-libp2p-pubsub; a
+// HistoryGossip above HistoryLength there must be an error, not a panic in
+// the message cache constructor.
+func TestGossipSubParamsHistory(t *testing.T) {
+	r := require.New(t)
+	saved := pubsub.GossipSubHistoryGossip
+	pubsub.GossipSubHistoryGossip = pubsub.GossipSubHistoryLength + 1
+	defer func() { pubsub.GossipSubHistoryGossip = saved }()
+	p := GossipSubParams{D: intp(6)}
+	r.ErrorContains(p.Validate(), "HistoryGossip=6 must not exceed HistoryLength=5")
+	var err error
+	r.NotPanics(func() {
+		_, err = NewHost(context.Background(), Port(0), SecureIO(), Gossip(), WithGossipSubParams(p))
+	})
+	r.ErrorContains(err, "HistoryGossip=6 must not exceed HistoryLength=5")
+}
+
+// Close stops the router even when the caller's context lives on.
+func TestHostCloseStopsPubSub(t *testing.T) {
+	r := require.New(t)
+	for _, opts := range [][]Option{
+		{Gossip()},
+		{Gossip(), WithGossipSubParams(GossipSubParams{D: intp(6), Dlo: intp(4), Dhi: intp(8)})},
+		{}, // floodsub
+	} {
+		h, err := NewHost(context.Background(), append([]Option{Port(0), SecureIO()}, opts...)...)
+		r.NoError(err)
+		top, err := h.pubsub.Join("before-close")
+		r.NoError(err)
+		r.NoError(top.Close())
+		r.NoError(h.Close())
+		// the event loop has exited: requests fail with the router's context error
+		_, err = h.pubsub.Join("after-close")
+		r.ErrorIs(err, context.Canceled)
+		r.Nil(h.pubsub.GetTopics())
 	}
 }
 
