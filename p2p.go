@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -86,6 +87,9 @@ type (
 		// hybrid key exchange between upgraded peers without allowing fallback
 		// to /noise.
 		DisableNoise bool `yaml:"disableNoise"`
+		// GossipSub overrides GossipSub router parameters. Unset fields keep
+		// the go-libp2p-pubsub defaults. Requires Gossip.
+		GossipSub GossipSubParams `yaml:"gossipSub"`
 	}
 
 	// RateLimitConfig all numbers are per second value.
@@ -310,16 +314,20 @@ func DisableNoise() Option {
 
 // Host is the main struct that represents a host that communicating with the rest of the P2P networks
 type Host struct {
-	host            core.Host
-	cfg             Config
-	topics          map[string]bool
-	kad             *dht.IpfsDHT
-	kadKey          cid.Cid
-	pubsub          *pubsub.PubSub
+	host   core.Host
+	cfg    Config
+	topics map[string]bool
+	kad    *dht.IpfsDHT
+	kadKey cid.Cid
+	pubsub *pubsub.PubSub
+	// pubsubCancel stops the pubsub router (event loop and heartbeat).
+	pubsubCancel    context.CancelFunc
 	pubs            map[string]*pubsub.Topic
 	blacklist       *LRUBlacklist
 	subs            map[string]*pubsub.Subscription
 	close           chan interface{}
+	closeOnce       sync.Once
+	closeErr        error
 	ctx             context.Context
 	peersLimiters   *lru.Cache
 	unicastLimiter  *lru.Cache
@@ -357,6 +365,11 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		return nil, errors.New("peer block list size must not be negative")
 	}
 	securityOpts, securityIDs, err := securityOptions(&cfg)
+	if err != nil {
+		return nil, err
+	}
+	// Checked before any listener is opened.
+	gossipSubOpts, err := gossipSubOptions(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +489,30 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	kad, err := dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
+	// From here on the libp2p host listens. Undo what has been started if a
+	// later step fails.
+	var (
+		kad          *dht.IpfsDHT
+		pubsubCancel context.CancelFunc
+		started      bool
+	)
+	defer func() {
+		if started {
+			return
+		}
+		if pubsubCancel != nil {
+			pubsubCancel()
+		}
+		if kad != nil {
+			if err := kad.Close(); err != nil {
+				Logger().Warn("failed to close DHT after a failed start", zap.Error(err))
+			}
+		}
+		if err := host.Close(); err != nil {
+			Logger().Warn("failed to close libp2p host after a failed start", zap.Error(err))
+		}
+	}()
+	kad, err = dht.New(host, dht.ProtocolPrefix(cfg.ProtocolID), dht.Mode(dht.ModeServer))
 	if err != nil {
 		return nil, err
 	}
@@ -522,10 +558,16 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		unicastLimiter: unicastLimiters,
 		peerManager:    pm,
 	}
-	myHost.pubsub, err = newPubSub(ctx, host,
+	// The router gets its own context so that Close stops it even when the
+	// caller's context lives on.
+	var pubsubCtx context.Context
+	pubsubCtx, pubsubCancel = context.WithCancel(ctx)
+	myHost.pubsubCancel = pubsubCancel
+	myHost.pubsub, err = newPubSub(pubsubCtx, host, append([]pubsub.Option{
 		pubsub.WithBlacklist(blacklist),
 		pubsub.WithMaxMessageSize(cfg.MaxMessageSize),
-		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)))
+		pubsub.WithAppSpecificRpcInspector(p2pMessageInspector(&myHost)),
+	}, gossipSubOpts...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -539,6 +581,7 @@ func NewHost(ctx context.Context, options ...Option) (*Host, error) {
 		zap.Bool("secureIO", myHost.cfg.SecureIO),
 		zap.Bool("gossip", myHost.cfg.Gossip),
 		zap.Any("security", securityIDs))
+	started = true
 	return &myHost, nil
 }
 
@@ -777,22 +820,30 @@ func securityOptions(cfg *Config) ([]libp2p.Option, []protocol.ID, error) {
 		[]protocol.ID{libp2ptls.ID, noise.ID}, nil
 }
 
-// Close closes the host
+// Close closes the host. The shutdown runs once: every step is attempted
+// even if an earlier one fails, and every call returns the joined errors.
 func (h *Host) Close() error {
-	if h.unicastHandlers != nil {
-		h.unicastHandlers.close()
-	}
-	for _, sub := range h.subs {
-		sub.Cancel()
-	}
-	if err := h.kad.Close(); err != nil {
-		return err
-	}
-	if err := h.host.Close(); err != nil {
-		return err
-	}
-	close(h.close)
-	return nil
+	h.closeOnce.Do(func() {
+		if h.unicastHandlers != nil {
+			h.unicastHandlers.close()
+		}
+		for _, sub := range h.subs {
+			sub.Cancel()
+		}
+		if h.pubsubCancel != nil {
+			h.pubsubCancel()
+		}
+		var errs []error
+		if err := h.kad.Close(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to close DHT"))
+		}
+		if err := h.host.Close(); err != nil {
+			errs = append(errs, errors.Wrap(err, "failed to close libp2p host"))
+		}
+		close(h.close)
+		h.closeErr = stderrors.Join(errs...)
+	})
+	return h.closeErr
 }
 
 func (h *Host) allowUnicast(src string) bool {
