@@ -330,3 +330,41 @@ func TestGossipSubTunedBroadcast(t *testing.T) {
 		return received.Load() == n
 	}))
 }
+
+// RequirePQKeyExchange and tuned GossipSub parameters work together: two
+// hosts connect over the PQ-only TLS transport and deliver a broadcast.
+func TestGossipSubParamsWithRequirePQKeyExchange(t *testing.T) {
+	r := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tuned := GossipSubParams{D: intp(6), Dlo: intp(4), Dhi: intp(8), HeartbeatInterval: durp(200 * time.Millisecond)}
+	received := make([]atomic.Int32, 2)
+	hosts := make([]*Host, 2)
+	for i := range hosts {
+		h, err := NewHost(ctx, Port(0), SecureIO(), DisableNoise(), RequirePQKeyExchange(), Gossip(),
+			MasterKey(t.Name()+strconv.Itoa(i)), WithGossipSubParams(tuned))
+		r.NoError(err)
+		r.NoError(h.AddBroadcastPubSub(ctx, "pq", nil, func(context.Context, peer.ID, []byte) error {
+			received[i].Add(1)
+			return nil
+		}))
+		hosts[i] = h
+	}
+	defer func() {
+		for _, h := range hosts {
+			r.NoError(h.Close())
+		}
+	}()
+	r.NoError(hosts[1].Connect(ctx, hosts[0].Info()))
+	r.NoError(waitUntil(50*time.Millisecond, 10*time.Second, func() bool {
+		return len(hosts[0].pubsub.ListPeers("pq")) == 1 && len(hosts[1].pubsub.ListPeers("pq")) == 1
+	}))
+	// a publish right after the peers see each other's subscription can be
+	// lost while the pubsub stream is still being set up; publish until the
+	// other host has one
+	r.NoError(waitUntil(200*time.Millisecond, 10*time.Second, func() bool {
+		r.NoError(hosts[1].Broadcast(ctx, "pq", []byte("hello")))
+		return received[0].Load() > 0
+	}))
+	r.Positive(received[1].Load())
+}
