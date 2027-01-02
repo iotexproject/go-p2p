@@ -204,6 +204,19 @@ func TestAddBootNode(t *testing.T) {
 		err       error
 		n         = 10
 	)
+	// Close in a cleanup so that the hosts are closed (once) even if the test
+	// fails: a leaked host keeps its fixed port, which reuseport lets later
+	// tests bind again, and its peer ID, and disturbs those tests.
+	t.Cleanup(func() {
+		for _, h := range append(hosts, bootstrap) {
+			if h == nil {
+				continue
+			}
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	for i := 0; i < n; i++ {
 		if i == 0 {
 			bootstrap, err = NewHost(ctx, Port(30000+i), SecureIO(), MasterKey(strconv.Itoa(i)))
@@ -231,20 +244,20 @@ func TestAddBootNode(t *testing.T) {
 		require.NoError(host.AddBootstrap(bAddr))
 	}
 
-	err = waitUntil(100*time.Millisecond, 3*time.Second, func() bool {
+	// Two hosts that discover each other at once can dial each other at the
+	// same moment; with reuseport that is a TCP simultaneous open, both TLS
+	// sides act as client, the handshake fails and each side backs off the
+	// other for 5s. Keep discovering for longer than that.
+	err = waitUntil(100*time.Millisecond, 15*time.Second, func() bool {
 		for _, host := range hosts {
 			if n-2 != len(host.ConnectedPeers()) {
+				_ = host.FindPeersAsync()
 				return false
 			}
 		}
 		return true
 	})
 	require.NoError(err)
-
-	for i := range hosts {
-		require.NoError(hosts[i].Close())
-	}
-	require.NoError(bootstrap.Close())
 }
 
 func TestBlacklist(t *testing.T) {
@@ -293,6 +306,18 @@ func TestConnect(t *testing.T) {
 		addrInfos = make([]peer.AddrInfo, n)
 	)
 
+	// close even if the test fails; see TestAddBootNode
+	t.Cleanup(func() {
+		time.Sleep(100 * time.Millisecond)
+		for _, h := range hosts {
+			if h == nil {
+				continue
+			}
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	for i := 0; i < n; i++ {
 		host, err := NewHost(ctx, Port(30000+i), SecureIO(), MasterKey(strconv.Itoa(i)))
 		require.NoError(err)
@@ -343,10 +368,6 @@ func TestConnect(t *testing.T) {
 		require.NoError(err)
 	})
 
-	time.Sleep(100 * time.Millisecond)
-	for i := 0; i < n; i++ {
-		require.NoError(hosts[i].Close())
-	}
 }
 
 func TestStream(t *testing.T) {
@@ -363,6 +384,18 @@ func TestStream(t *testing.T) {
 		mu = sync.RWMutex{}
 	)
 
+	// close even if the test fails; see TestAddBootNode
+	t.Cleanup(func() {
+		time.Sleep(100 * time.Millisecond)
+		for _, h := range hosts {
+			if h == nil {
+				continue
+			}
+			if err := h.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	for i := 0; i < n; i++ {
 		host, err := NewHost(ctx, Port(30000+i), SecureIO(), MasterKey(strconv.Itoa(i)))
 		require.NoError(err)
@@ -520,10 +553,6 @@ func TestStream(t *testing.T) {
 		require.NoError(err)
 	})
 
-	time.Sleep(100 * time.Millisecond)
-	for i := 0; i < n; i++ {
-		require.NoError(hosts[i].Close())
-	}
 }
 
 func waitUntil(interval time.Duration, timeout time.Duration, cond func() bool) error {
